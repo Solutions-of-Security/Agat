@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
-import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ProcessVersionDocument, ResultDestination, StartProcessRequest } from "../types";
+import type { Agent, AgatRole, ComputeNode, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ProcessVersionDocument, ResultDestination, StartProcessRequest } from "../types";
 import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
 import { api } from "../lib/api";
 import { CopyProjectLink } from "./CopyProjectLink";
 import { publishedFormRoute } from "../navigation";
-import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
+import {
+  catalogProcessRequest,
+  matchingTemplateAgents,
+  suggestedProcessName,
+  type CatalogProcessTemplate,
+  type ProcessSource,
+} from "../processTemplates";
 import { Icon } from "./Icon";
 import { KnowledgeCollectionPicker } from "./KnowledgeCollectionPicker";
 import { ResultStorageFields } from "./ResultStorageFields";
@@ -28,7 +34,9 @@ interface DialogStateProps {
 }
 
 interface NewProcessDialogProps extends DialogStateProps {
+  initialSource: ProcessSource;
   canRun: boolean;
+  nodes: ComputeNode[];
   processes: ProcessDefinition[];
   agents: Agent[];
   onSubmit: (payload: CreateProcessRequest) => void;
@@ -36,10 +44,36 @@ interface NewProcessDialogProps extends DialogStateProps {
   onPackRun: (runId: string) => void | Promise<void>;
 }
 
-export function NewProcessDialog({ open, busy, error, processes, agents, onClose, onSubmit, roles, canRun, onPackInstalled, onPackRun }: NewProcessDialogProps) {
+export function NewProcessDialog({
+  initialSource,
+  open,
+  busy: saving,
+  error,
+  processes,
+  agents,
+  nodes,
+  canRun,
+  onClose,
+  onSubmit,
+  roles,
+  onPackInstalled,
+  onPackRun,
+}: NewProcessDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
-  const [source, setSource] = useState("pack");
+  const [source, setSource] = useState<ProcessSource>(initialSource);
+  const [installing, setInstalling] = useState(false);
+  const busy = saving || installing;
+  const [projectTemplateId, setProjectTemplateId] = useState("");
+  const projectTemplates = processes.filter((process) => process.isTemplate);
+  const drafts = useRef<Partial<Record<ProcessSource, { name: string; description: string }>>>({});
+  const processNames = processes.map((process) => process.name);
+  const sources: { id: ProcessSource; label: string }[] = [
+    { id: "pack", label: "Готовый отчёт" },
+    { id: "catalog", label: "Каталог" },
+    { id: "basic", label: "Базовая схема" },
+    ...(projectTemplates.length ? [{ id: "project" as const, label: "Шаблон проекта" }] : []),
+  ];
   const [catalog, setCatalog] = useState<ProcessTemplateCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -47,56 +81,95 @@ export function NewProcessDialog({ open, busy, error, processes, agents, onClose
   const [bindings, setBindings] = useState<Record<string, string>>({});
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const preflight = useScenarioPreflight("process-templates", selected?.id ?? null, {
-    catalogTemplateVersion: selected?.version, templateBindings: bindings,
-  }, open && source === "catalog");
+  const preflight = useScenarioPreflight(
+    "process-templates",
+    selected?.id ?? null,
+    {
+      catalogTemplateVersion: selected?.version,
+      templateBindings: bindings,
+    },
+    open && source === "catalog",
+  );
+
+  function switchSource(next: ProcessSource) {
+    if (source === next) return;
+    drafts.current[source] = { name, description };
+    const draft = drafts.current[next];
+    setName(draft?.name ?? (next === "basic" ? suggestedProcessName("Новый процесс", processNames) : ""));
+    setDescription(draft?.description ?? "");
+    setSource(next);
+  }
+
+  function selectProjectTemplate(id: string) {
+    const template = projectTemplates.find((item) => item.id === id);
+    if (!template) return;
+    setProjectTemplateId(id);
+    setName(suggestedProcessName(template.name, processNames));
+    setDescription(template.description ?? "");
+  }
 
   function recoverTemplate(event: MouseEvent<HTMLAnchorElement>, href: string) {
     if (href.startsWith("#processes")) {
       event.preventDefault();
-      if (recoveryTarget(href).has("templateId")) { setSelected(null); setLoadAttempt((value) => value + 1); return; }
+      if (recoveryTarget(href).has("templateId")) {
+        setSelected(null);
+        setLoadAttempt((value) => value + 1);
+        return;
+      }
       const nodeId = recoveryTarget(href).get("nodeId");
       const roleId = selected?.stages.find((stage) => stage.id === nodeId)?.roleId;
-      const control = roleId ? document.getElementById(`template-role-${roleId}`) : formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const control = roleId
+        ? document.getElementById(`template-role-${roleId}`)
+        : formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]');
       control?.focus();
       control?.scrollIntoView({ block: "center" });
     } else onClose();
   }
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || source !== "catalog") return;
     let cancelled = false;
     setCatalog(null);
     setCatalogError(null);
-    void api.processTemplates().then((result) => {
-      if (!cancelled) setCatalog(result);
-    }).catch((requestError: unknown) => {
-      if (!cancelled) setCatalogError(requestError instanceof Error ? requestError.message : "Не удалось загрузить каталог");
-    });
-    return () => { cancelled = true; };
-  }, [open, loadAttempt]);
+    void api
+      .processTemplates()
+      .then((result) => {
+        if (!cancelled) setCatalog(result);
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled)
+          setCatalogError(requestError instanceof Error ? requestError.message : "Не удалось загрузить каталог");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, loadAttempt, source]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
       formRef.current?.reset();
-      setSource("pack");
+      drafts.current = {};
+      setSource(initialSource);
+      setProjectTemplateId("");
       setSelected(null);
       setBindings({});
-      setName("");
+      setName(initialSource === "basic" ? suggestedProcessName("Новый процесс", processNames) : "");
       setDescription("");
       dialog.showModal();
+      dialog.scrollTop = 0;
     }
     if (!open && dialog.open) dialog.close();
-  }, [open]);
+  }, [open, initialSource]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (source === "pack") return;
+    if (busy || source === "pack" || !name.trim() || (source === "project" && !projectTemplateId)) return;
     const data = new FormData(event.currentTarget);
     if (source === "catalog") {
-      if (selected) onSubmit(catalogProcessRequest(selected, name, description, bindings, data.get("isTemplate") === "on"));
+      if (selected)
+        onSubmit(catalogProcessRequest(selected, name, description, bindings, data.get("isTemplate") === "on"));
       return;
     }
     onSubmit({
@@ -110,72 +183,173 @@ export function NewProcessDialog({ open, busy, error, processes, agents, onClose
   function selectTemplate(template: CatalogProcessTemplate) {
     if (template.id === selected?.id) return;
     setSelected(template);
-    setBindings({});
-    setName(suggestedProcessName(template.name, processes.map((process) => process.name)));
+    setBindings(matchingTemplateAgents(template, agents));
+    setName(suggestedProcessName(template.name, processNames));
     setDescription(template.description);
   }
 
   return (
-    <dialog className="run-dialog process-dialog process-catalog-dialog" ref={dialogRef} aria-labelledby="new-process-dialog-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    <dialog
+      className="run-dialog process-dialog process-catalog-dialog"
+      ref={dialogRef}
+      aria-labelledby="new-process-dialog-title"
+      onCancel={(event) => {
+        if (busy) event.preventDefault();
+        else onClose();
+      }}
+    >
       <form ref={formRef} onSubmit={submit}>
         <div className="dialog-head">
-          <div><h2 id="new-process-dialog-title">Новый процесс</h2><p>Установите готовый пакет или выберите схему для настройки</p></div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть">
+          <div>
+            <h2 id="new-process-dialog-title">Новый процесс</h2>
+          </div>
+          <button className="icon-button" type="button" disabled={busy} onClick={onClose} aria-label="Закрыть">
             <Icon name="close" />
           </button>
         </div>
-        <label className="field">
-          <span>Источник процесса</span>
-          <select value={source} onChange={(event) => setSource(event.target.value)} disabled={busy}>
-            <option value="pack">Готовый пакет: внутренний отчёт</option>
-            <option value="catalog">Каталог типовых процессов</option>
-            <option value="project">Шаблон проекта</option>
-            <option value="basic">Базовый граф</option>
-          </select>
-        </label>
-        {source === "pack" && open ? <ProcessPackInstaller canExecute={canRun} roles={roles} onClose={onClose} onInstalled={onPackInstalled} onRun={onPackRun} /> : null}
-        {source === "catalog" ? (
-          catalog ? <ProcessTemplatePicker catalog={catalog} selected={selected} agents={agents} bindings={bindings} disabled={busy}
-            onSelect={selectTemplate} onBindingChange={(roleId, agentId) => setBindings((current) => ({ ...current, [roleId]: agentId }))} />
-            : catalogError ? <div><p className="form-error" role="alert">{catalogError}</p><button type="button" className="button button--secondary" onClick={() => setLoadAttempt((value) => value + 1)}>Повторить загрузку каталога</button></div>
-              : <p role="status">Загружаем каталог процессов…</p>
-        ) : null}
-        {source === "catalog" && selected ? <ScenarioPreflightPanel {...preflight} roles={roles} onRefresh={preflight.refresh} onRecover={recoverTemplate} /> : null}
-        {source !== "pack" ? <>
-        <label className="field">
-          <span>Название</span>
-          <input name="name" required maxLength={100} placeholder="Например, еженедельный отчёт" value={name} onChange={(event) => setName(event.target.value)} disabled={busy} />
-        </label>
-        <label className="field">
-          <span>Описание</span>
-          <textarea name="description" rows={2} maxLength={1_000} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Что автоматизирует процесс и какой результат считается готовым" disabled={busy} />
-        </label>
-        {source === "project" ? <label className="field">
-          <span>Начать из шаблона</span>
-          <select name="templateId" defaultValue="" required disabled={busy}>
-            <option value="" disabled>Выберите шаблон проекта</option>
-            {processes.filter((process) => process.isTemplate).map((process) => (
-              <option value={process.id} key={process.id}>{process.name} · {process.publishedVersion ? `v${process.publishedVersion}` : "черновик"}</option>
-            ))}
-          </select>
-          {processes.every((process) => !process.isTemplate) ? <small>В проекте пока нет шаблонов. Создайте процесс из каталога и отметьте «Сохранить как шаблон».</small> : null}
-        </label> : null}
-        <label className="approval-toggle process-approval-toggle">
-          <input type="checkbox" name="isTemplate" disabled={busy} />
-          <span><strong>Сохранить как шаблон</strong><small>Процесс появится в каталоге переиспользуемых заготовок.</small></span>
-        </label>
-        {source === "basic" ? <div className="process-dialog__hint">
-          <Icon name="shield" size={20} />
-          <span><strong>Безопасный стартовый шаблон</strong><small>Старт, агенты, условие, цикл с лимитом и завершение уже связаны.</small></span>
-        </div> : null}
-        {error ? <p className="form-error" role="alert">{error}</p> : null}
-        <div className="dialog-actions">
-          <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy || (source === "catalog" && (!catalog || !selected))}>
-            <Icon name="plus" size={17} />{busy ? "Создаём…" : "Создать процесс"}
-          </button>
+        <div className="process-source" role="group" aria-label="Источник процесса">
+          {sources.map(({ id, label }) => (
+            <button
+              type="button"
+              key={id}
+              disabled={busy}
+              aria-pressed={source === id}
+              onClick={() => switchSource(id)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
-        </> : null}
+        {source === "pack" && open ? (
+          <ProcessPackInstaller
+            roles={roles}
+            nodes={nodes}
+            canExecute={canRun}
+            onBusy={setInstalling}
+            onClose={onClose}
+            onInstalled={onPackInstalled}
+            onRun={onPackRun}
+          />
+        ) : null}
+        {source === "catalog" ? (
+          catalog ? (
+            <ProcessTemplatePicker
+              catalog={catalog}
+              selected={selected}
+              agents={agents}
+              bindings={bindings}
+              disabled={busy}
+              onSelect={selectTemplate}
+              onBindingChange={(roleId, agentId) => setBindings((current) => ({ ...current, [roleId]: agentId }))}
+            />
+          ) : catalogError ? (
+            <div>
+              <p className="form-error" role="alert">
+                {catalogError}
+              </p>
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => setLoadAttempt((value) => value + 1)}
+              >
+                Повторить загрузку каталога
+              </button>
+            </div>
+          ) : (
+            <p role="status">Загружаем каталог процессов…</p>
+          )
+        ) : null}
+        {source === "catalog" && selected ? (
+          <ScenarioPreflightPanel
+            {...preflight}
+            roles={roles}
+            onRefresh={preflight.refresh}
+            onRecover={recoverTemplate}
+          />
+        ) : null}
+        {source === "project" && (
+          <label className="field">
+            <span>Шаблон проекта</span>
+            <select
+              name="templateId"
+              value={projectTemplateId}
+              required
+              disabled={busy}
+              onChange={(event) => selectProjectTemplate(event.target.value)}
+            >
+              <option value="" disabled>
+                Выберите шаблон проекта
+              </option>
+              {projectTemplates.map((process) => (
+                <option value={process.id} key={process.id}>
+                  {process.name} · {process.publishedVersion ? `v${process.publishedVersion}` : "черновик"}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {source !== "pack" && (source !== "catalog" || selected) && (source !== "project" || projectTemplateId) ? (
+          <div className="process-create-fields" key={source}>
+            <label className="field">
+              <span>Название</span>
+              <input
+                name="name"
+                required
+                maxLength={100}
+                placeholder="Например, еженедельный отчёт"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                disabled={busy}
+              />
+            </label>
+            <label className="field">
+              <span>Описание</span>
+              <textarea
+                name="description"
+                rows={2}
+                maxLength={1_000}
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder="Что автоматизирует процесс и какой результат считается готовым"
+                disabled={busy}
+              />
+            </label>
+            <label className="approval-toggle process-approval-toggle">
+              <input type="checkbox" name="isTemplate" disabled={busy} />
+              <span>
+                <strong>Сохранить как шаблон</strong>
+                <small>По этой схеме можно будет создавать другие процессы в проекте.</small>
+              </span>
+            </label>
+            {source === "basic" ? (
+              <div className="process-dialog__hint">
+                <Icon name="shield" size={20} />
+                <span>
+                  <strong>Схема откроется в редакторе</strong>
+                  <small>Этапы уже связаны. Публикация и запуск выполняются отдельно.</small>
+                </span>
+              </div>
+            ) : null}
+            {error ? (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            ) : null}
+            <div className="dialog-actions">
+              <button className="button button--secondary" type="button" onClick={onClose}>
+                Отмена
+              </button>
+              <button
+                className="button button--primary"
+                type="submit"
+                disabled={busy || !name.trim() || (source === "catalog" && (!catalog || !selected))}
+              >
+                <Icon name="plus" size={17} />
+                {busy ? "Создаём…" : "Создать процесс"}
+              </button>
+            </div>
+          </div>
+        ) : null}
       </form>
     </dialog>
   );

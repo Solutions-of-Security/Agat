@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { allRuns, type RunQueueFilter, type RunQueueTab } from "../runQueueFilters";
 
 import type { Run, RunStatus } from "../types";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
@@ -8,7 +8,7 @@ const statusCopy: Record<RunStatus, string> = {
   queued: "В очереди",
   running: "Выполняется",
   waiting_approval: "Требует решения",
-  waiting_external: "Ждёт signal",
+  waiting_external: "Ждёт сигнала",
   compensating: "Компенсация",
   completed: "Завершён",
   failed: "Ошибка",
@@ -20,7 +20,7 @@ function shortTime(value: string | null) {
   return new Intl.DateTimeFormat("ru-RU", {
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
+    ...(new Date(value).toDateString() === new Date().toDateString() ? {} : { day: "2-digit", month: "short" }),
   }).format(new Date(value));
 }
 
@@ -36,54 +36,107 @@ function Status({ status }: { status: RunStatus }) {
 interface RunQueueProps {
   runs: Run[];
   selectedRunId: string | null;
-  mode?: "all" | "approvals";
-  approvalRunIds?: string[];
+  filter: RunQueueFilter;
+  onFilter: (filter: RunQueueFilter) => void;
+  total: number;
   onSelect: (runId: string) => void;
 }
 
-type QueueTab = "queue" | "active" | "history";
-
-const queueTabs: readonly TabDefinition<QueueTab>[] = [
-  { id: "queue", label: <><Icon name="list" size={18} />Все</> },
-  { id: "active", label: <><Icon name="play" size={18} />Активные</> },
-  { id: "history", label: <><Icon name="clock" size={18} />История</> },
+const queueTabs: readonly TabDefinition<RunQueueTab>[] = [
+  {
+    id: "queue",
+    label: (
+      <>
+        <Icon name="list" size={18} />
+        Все
+      </>
+    ),
+  },
+  {
+    id: "active",
+    label: (
+      <>
+        <Icon name="play" size={18} />
+        Активные
+      </>
+    ),
+  },
+  {
+    id: "history",
+    label: (
+      <>
+        <Icon name="clock" size={18} />
+        История
+      </>
+    ),
+  },
 ];
 
-export function RunQueue({ runs, selectedRunId, mode = "all", approvalRunIds = [], onSelect }: RunQueueProps) {
-  const [tab, setTab] = useState<QueueTab>("queue");
-  const approvalIds = useMemo(() => new Set(approvalRunIds), [approvalRunIds]);
-  const visibleRuns = runs.filter((run) => {
-    if (mode === "approvals") return run.status === "waiting_approval" || approvalIds.has(run.id);
-    if (tab === "active") return run.status === "running" || run.status === "waiting_approval";
-    if (tab === "history") return ["completed", "failed", "cancelled"].includes(run.status);
-    return true;
-  });
+export function RunQueue({ runs, total, filter, onFilter, selectedRunId, onSelect }: RunQueueProps) {
+  const { status, tab, query } = filter;
+  const hasFilter = !!query || tab !== "queue" || !!status;
+  const emptyLabel = !total
+    ? "Здесь появятся запуски проекта."
+    : query.trim()
+      ? "Запусков по этому запросу нет."
+      : status === "queued"
+        ? "В очереди пока нет задач."
+        : status === "running"
+          ? "Сейчас ничего не выполняется."
+          : tab === "history"
+            ? "Завершённых запусков пока нет."
+            : "Все задачи завершены.";
 
   return (
-    <section className={`queue-panel${mode === "approvals" ? " queue-panel--approvals" : ""}`} id="queue" aria-labelledby="queue-title">
-      <div className="section-header">
-        <div>
-          <h2 id="queue-title">{mode === "approvals" ? "Ожидают решения" : "Запуски"}</h2>
-          <p>{mode === "approvals" ? "Выберите запрос" : "Выберите запуск"}</p>
-        </div>
-        <span className="section-header__meta"><Icon name={mode === "approvals" ? "check" : "list"} size={16} />{visibleRuns.length}</span>
-      </div>
-      {mode === "all" ? (
-        <AccessibleTabList activeTab={tab} ariaLabel="Фильтр запусков" className="queue-tabs" idPrefix="run-queue" tabs={queueTabs} onChange={setTab} />
-      ) : null}
-      {mode === "all" ? queueTabs.map((queueTab) => (
-        <TabPanel active={tab === queueTab.id} idPrefix="run-queue" tabId={queueTab.id} className="queue-tab-panel" key={queueTab.id}>
-          {visibleRuns.length === 0 ? (
-            <div className="empty-state">Очередь свободна. Создайте первый запуск.</div>
+    <section className="queue-panel" id="queue" aria-label="Список запусков">
+      <label className="queue-search">
+        <Icon name="search" size={18} />
+        <input
+          type="search"
+          placeholder="Запуск, агент или ID"
+          value={query}
+          aria-label="Поиск запусков"
+          onChange={(event) => onFilter({ ...filter, query: event.target.value })}
+        />
+        <span role="status" aria-label="Найдено запусков">
+          {runs.length}
+        </span>
+      </label>
+      <AccessibleTabList
+        activeTab={tab}
+        ariaLabel="Фильтр запусков"
+        className="queue-tabs"
+        idPrefix="run-queue"
+        tabs={queueTabs}
+        onChange={(next) => onFilter({ tab: next, query, status: null })}
+      />
+      {status && (
+        <button type="button" className="queue-status-filter" onClick={() => onFilter({ ...filter, status: null })}>
+          {status === "running" ? "В работе" : "В очереди"} <Icon name="close" size={16} />
+        </button>
+      )}
+      {queueTabs.map((queueTab) => (
+        <TabPanel
+          active={tab === queueTab.id}
+          idPrefix="run-queue"
+          tabId={queueTab.id}
+          className="queue-tab-panel"
+          key={queueTab.id}
+        >
+          {!runs.length ? (
+            <div className="empty-state">
+              {emptyLabel}
+              {hasFilter && (
+                <button className="button button--secondary" type="button" onClick={() => onFilter(allRuns)}>
+                  Все запуски
+                </button>
+              )}
+            </div>
           ) : (
-            <RunList runs={visibleRuns} selectedRunId={selectedRunId} onSelect={onSelect} />
+            <RunList runs={runs} selectedRunId={selectedRunId} onSelect={onSelect} />
           )}
         </TabPanel>
-      )) : visibleRuns.length === 0 ? (
-        <div className="empty-state">{mode === "approvals" ? "Нет действий, ожидающих решения." : "Очередь свободна. Создайте первый запуск."}</div>
-      ) : (
-        <RunList runs={visibleRuns} selectedRunId={selectedRunId} onSelect={onSelect} />
-      )}
+      ))}
     </section>
   );
 }
@@ -93,7 +146,9 @@ function RunList({ runs, selectedRunId, onSelect }: Pick<RunQueueProps, "runs" |
     <ul className="run-list">
       {runs.map((run) => {
         const completedStages = run.stages.filter((stage) => stage.status === "completed").length;
-        const activeStage = run.stages.find((stage) => ["running", "waiting_approval", "waiting_external"].includes(stage.status));
+        const activeStage = run.stages.find((stage) =>
+          ["running", "waiting_approval", "waiting_external"].includes(stage.status),
+        );
         return (
           <li key={run.id}>
             <button
@@ -111,7 +166,8 @@ function RunList({ runs, selectedRunId, onSelect }: Pick<RunQueueProps, "runs" |
                 <time dateTime={run.createdAt}>{shortTime(run.createdAt)}</time>
               </span>
               <span className="run-list__progress">
-                {activeStage ? `${activeStage.agent.name} · ` : ""}{completedStages} из {run.stages.length} этапов
+                {(activeStage ?? run.stages.at(-1))?.agent.name} · Этапов завершено {completedStages} из{" "}
+                {run.stages.length}
               </span>
             </button>
           </li>

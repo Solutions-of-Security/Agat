@@ -1,3 +1,4 @@
+import { matchesSearch, searchTerms } from "./searchText";
 import type { AgatEvent, Approval, McpRiskTier, McpToolPolicy, McpToolRisk, ProcessFormData, Run, StageApproval } from "./types";
 
 export type ApprovalStateFilter = "pending" | "resolved" | "all";
@@ -281,10 +282,10 @@ function makeItem(approval: Approval, source: ApprovalInboxSource, pending: bool
     runName,
     effect: approval.kind === "mcp_tool"
       ? `Вызовет ${approval.toolName} через ${serverName || "MCP-сервер"}. После ответа запуск «${runName}» продолжится.`
-      : `${approval.summary} После подтверждения запуск «${runName}» продолжит выполнение.`,
+      : `${approval.summary.trim()}${/[.!?…]$/.test(approval.summary.trim()) ? "" : "."} После подтверждения выполнение продолжится.`,
     riskReason: approval.kind === "mcp_tool"
       ? approval.policyReason
-      : "Решение снимает ручную контрольную точку процесса и продолжает выполнение следующих этапов.",
+      : "Проверьте, можно ли передать эти данные агентам на следующих этапах.",
     requestedAt,
     expiresAt: approval.kind === "mcp_tool" ? approval.expiresAt ?? null : null,
     decidedAt: decision.decidedAt,
@@ -344,7 +345,7 @@ export function filterApprovalInboxItems(
   filters: ApprovalInboxFilters,
   now = Date.now(),
 ): ApprovalInboxItem[] {
-  const query = filters.search.trim().toLocaleLowerCase("ru");
+  const query = searchTerms(filters.search);
   return items.filter((item) => {
     if (filters.state === "pending" && item.status !== "pending") return false;
     if (filters.state === "resolved" && item.status === "pending") return false;
@@ -352,7 +353,7 @@ export function filterApprovalInboxItems(
     if (filters.risk === "standard" && ["high", "critical"].includes(item.riskTier)) return false;
     if (filters.kind !== "all" && item.approval.kind !== filters.kind) return false;
     if (filters.deadline !== "all" && approvalDeadlineState(item, now) !== filters.deadline) return false;
-    if (!query) return true;
+    if (!query.length) return true;
     const haystack = [
       item.action,
       item.requester,
@@ -360,8 +361,8 @@ export function filterApprovalInboxItems(
       item.runName,
       item.approval.summary,
       item.approval.kind === "mcp_tool" ? item.approval.policyReason : "",
-    ].join(" ").toLocaleLowerCase("ru");
-    return haystack.includes(query);
+    ].join(" ");
+    return matchesSearch(haystack, query);
   });
 }
 
@@ -375,9 +376,9 @@ export function formatApprovalWait(requestedAt: string, now = Date.now()): strin
 }
 
 export function formatApprovalDeadline(expiresAt: string | null, now = Date.now()): string {
-  if (!expiresAt) return "Срок не задан";
+  if (!expiresAt) return "Не задан";
   const remainingMinutes = Math.ceil((new Date(expiresAt).getTime() - now) / 60_000);
-  if (remainingMinutes <= 0) return "Срок истёк";
+  if (remainingMinutes <= 0) return "Истёк";
   if (remainingMinutes < 60) return `Осталось ${remainingMinutes} мин`;
   const hours = Math.ceil(remainingMinutes / 60);
   if (hours < 24) return `Осталось ${hours} ч`;

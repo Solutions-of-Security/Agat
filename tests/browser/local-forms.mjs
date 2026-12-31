@@ -61,7 +61,7 @@ export async function withForms(page, work, {a2aEnabled = false} = {}) {
       await page.getByRole("button", {name: "Войти", exact: true}).click();
       await expect(page.getByLabel("Активный проект")).toBeVisible();
       await page.goto(origin + "/#runs");
-      await expect(page.locator("#queue-title")).toBeAttached();
+      await expect(page.getByRole("region", { name: "Список запусков" })).toBeAttached();
     }
     await work({read, run, login, id, other, foreign, store, users, origin});
     expect(errors).toEqual([]);

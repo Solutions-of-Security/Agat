@@ -8,6 +8,34 @@ export const RUN_PRIORITY_VALUES: Record<RunPriorityPreset, number> = {
   urgent: 100,
 };
 
+export type RunPreset = {
+  agentIds?: string[];
+  input?: string;
+  knowledgeCollectionIds?: string[];
+};
+
+// Task input may contain private documents. Only the name is shown in shared lists.
+export function suggestedRunName(agent: string, now: Date = new Date()): string {
+  const stamp = new Intl.DateTimeFormat("ru-RU", {
+    day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).format(now);
+  return `${agent.trim().slice(0, 96) || "Запуск"} · ${stamp}`;
+}
+
+export function quickRunRequest(agent: Pick<Agent, "id" | "name">, input: string): CreateRunRequest {
+  return buildCreateRunRequest({
+    name: suggestedRunName(agent.name),
+    input,
+    executionMode: "sequential",
+    priority: RUN_PRIORITY_VALUES.normal,
+    approvalRequired: true,
+    agentIds: [agent.id],
+    resultDestination: "history",
+    artifactPath: "",
+    knowledgeCollectionIds: [],
+  });
+}
+
 export interface RunDraft {
   name: string;
   input: string;

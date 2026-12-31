@@ -22,7 +22,7 @@ test("knowledge form uses model defaults and preserves explicit chunk sizes", as
     await expect(size).toHaveValue("1200");
     await expect(size).toHaveAccessibleDescription(/EmbeddingGemma.*2 040.*UTF-8/);
     await size.fill(override);
-    await form.getByLabel("Embedding-модель", { exact: true }).fill(model);
+    await form.getByLabel("Модель для поиска", { exact: true }).fill(model);
     await expect(size).toHaveValue(override);
     if (model === "embeddinggemma:latest") {
       await expect(form).toBeVisible();
@@ -56,7 +56,7 @@ test("collection defaults work without opening advanced settings", async ({ page
   await page.getByRole("button", { name: "Коллекция", exact: true }).click();
   const form = page.getByRole("form", { name: "Новая коллекция" });
   const title = form.getByLabel("Название", { exact: true });
-  const model = form.getByLabel("Embedding-модель", { exact: true });
+  const model = form.getByLabel("Модель для поиска", { exact: true });
   await expect(title).toBeFocused();
   await expect(model).toBeHidden();
   const selected = await model.inputValue();
@@ -94,7 +94,7 @@ test("invalid collapsed settings open on submit and retain overrides including z
   await page.getByRole("button", { name: "Коллекция", exact: true }).click();
   const form = page.getByRole("form", { name: "Новая коллекция" });
   const title = form.getByLabel("Название", { exact: true });
-  const model = form.getByLabel("Embedding-модель", { exact: true });
+  const model = form.getByLabel("Модель для поиска", { exact: true });
   const overlap = form.getByLabel("Перекрытие", { exact: true });
   const create = form.getByRole("button", { name: "Создать коллекцию" });
   const summary = form.locator("summary");
@@ -164,7 +164,7 @@ test("first collection keeps its model when the list of nodes changes", async ({
   await first.click();
   const title = form.getByLabel("Название", { exact: true });
   await title.fill("Заметки");
-  const model = form.getByLabel("Embedding-модель", { exact: true });
+  const model = form.getByLabel("Модель для поиска", { exact: true });
   await expect(model).toHaveValue("embeddinggemma");
   store.registerNode({ name: "live", platform: "test", enrollmentToken: "fixture", models: ["local"], embeddingModels: ["another-model"] });
   await expect(form.locator('datalist option[value="another-model"]')).toHaveCount(1, { timeout: 22_000 });

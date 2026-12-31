@@ -8,15 +8,15 @@ const posted=(page,suffix="")=>page.waitForResponse(r=>r.request().method()==="P
 
 async function open(page,origin,writer,prompt) {
   await page.goto(origin+"/#evals");
-  await button(page,"Новый эксперимент").click();
-  const dialog=page.getByRole("dialog",{name:"Новый эксперимент"});
+  await button(page,"Новая проверка").click();
+  const dialog=page.getByRole("dialog",{name:"Новая проверка"});
   await dialog.getByLabel("Название",{exact:true}).fill(name);
   // Built-in prompts may share a timestamp with the newly created one.
   await dialog.getByRole("combobox",{name:"Версия инструкции"}).selectOption(prompt.id+":1");
   const field=dialog.getByRole("combobox",{name:"Источник ответа",exact:true});
   await expect(field).toHaveValue(writer.reference+":"+writer.revision);
   await expect(dialog).toContainText("Локально · writer · версия "+writer.revision);
-  return {dialog,field,submit:button(dialog,"Запустить эксперимент")};
+  return {dialog,field,submit:button(dialog,"Запустить проверку")};
 }
 
 test("choosing a local candidate and a separate judge sends their pinned versions",async ({page},info)=>{
@@ -53,7 +53,7 @@ test("choosing a local candidate and a separate judge sends their pinned version
     expect(await source.evaluate(el=>el.getBoundingClientRect().right<=innerWidth+1)).toBe(true);
     await page.screenshot({path:info.outputPath("eval-local-judge.png"),scale:"css"});
     const judgment=posted(page,"/"+trial.id+"/judge");
-    await button(page,"Запустить судью").click();
+    await button(page,"Оценить моделью").click();
     const accepted=await judgment;
     expect(accepted.request().postDataJSON().model).toBe(judge.reference+":1");
     expect(accepted.ok()).toBe(true);
@@ -95,7 +95,7 @@ test("a judge rotation between selection and POST leaves the answer unjudged",as
       await route.continue();
     },{times:1});
     const response=posted(page,suffix);
-    await button(page,"Запустить судью").click();
+    await button(page,"Оценить моделью").click();
     const rejected=await response;
     expect(rejected.request().postDataJSON().model).toBe(judge.reference+":1");
     expect(rejected.ok()).toBe(false);

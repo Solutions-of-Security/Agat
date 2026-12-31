@@ -9,8 +9,8 @@ async function openForm(page, request, name) {
   await article.getByRole("button", { name: "Документ", exact: true }).click();
   const form = article.locator("form.knowledge-ingest");
   return {
-    collection, form, picker: form.locator('input[type="file"]'), title: form.getByLabel("Название", { exact: true }),
-    text: form.getByRole("textbox", { name: "Текст", exact: true }), submit: form.getByRole("button", { name: "Загрузить и разобрать" }),
+    collection, form, picker: form.locator('input[type="file"]'), title: form.getByLabel("Название документа", { exact: true }),
+    text: form.getByRole("textbox", { name: "Текст", exact: true }), submit: form.getByRole("button", { name: "Загрузить и индексировать" }),
   };
 }
 
@@ -37,7 +37,7 @@ test("invalid text preserves the draft and only an explicit retry sends the corr
   await form.evaluate(node => node.requestSubmit());
   await expect(form.getByRole("alert")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-  await form.getByRole("button", { name: "Вернуться к черновику" }).click();
+  await form.getByRole("button", { name: "Вернуться к тексту" }).click();
   await expect(form.getByRole("alert")).toHaveCount(0);
   await expect(submit).toBeEnabled();
   await expect(text).toHaveValue("Несохранённый текст");
@@ -81,7 +81,7 @@ test("a failed replacement clears binary bytes and late reads cannot replace the
   await expect(title).toHaveValue("");
   await expect(text).toHaveValue("");
   await expect(submit).toBeDisabled();
-  await form.getByRole("button", { name: "Ввести текст" }).click();
+  await form.getByRole("button", { name: "Вернуться к тексту" }).click();
   await expect(form.getByRole("alert")).toHaveCount(0);
   await page.evaluate(() => {
     const read = File.prototype.arrayBuffer;

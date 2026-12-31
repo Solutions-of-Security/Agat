@@ -40,7 +40,7 @@ async function withResult(page, check, change, {mixed = false, rejectTrace = fal
       await page.goto(origin+"/#runs/"+run.id);
       await page.getByText("Технические детали",{exact:true}).click();
       if (rejectTrace) await expect(page.getByText(/Журнал относится к другому запуску/)).toBeVisible();
-      await page.getByRole("tab",{name:/Replay \/ Eval/}).click();
+      await page.getByRole("tab",{name:/Повторы и оценка/}).click();
       const card = page.locator(".manifest-card");
       await expect(card).toBeVisible();
       if (rejectTrace) await expect(card).not.toContainText(trace.manifest.manifestSha256);

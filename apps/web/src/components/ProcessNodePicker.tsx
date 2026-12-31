@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type { ProcessNodeType } from "../types";
 import { useModalFocus } from "../hooks/useModalFocus";
+import { matchesSearch, searchTerms } from "../searchText";
+import type { ProcessNodeType } from "../types";
 import { Icon, type IconName } from "./Icon";
 
 export interface ProcessNodeTool {
@@ -36,7 +37,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Выполнить задачу выбранным агентом",
     category: "agent",
     icon: "agents",
-    keywords: ["модель", "llm", "worker"],
+    keywords: ["модель", "llm", "worker", "исполнитель", "ии"],
   },
   {
     type: "http",
@@ -44,7 +45,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Получить или отправить данные во внешнюю систему",
     category: "data",
     icon: "terminal",
-    keywords: ["api", "rest", "webhook", "request"],
+    keywords: ["api", "rest", "webhook", "request", "вебхук", "отправить"],
   },
   {
     type: "transform",
@@ -52,7 +53,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Собрать новый текст из входа и JSON",
     category: "data",
     icon: "layers",
-    keywords: ["template", "set", "map", "json"],
+    keywords: ["template", "set", "map", "json", "собрать", "склеить", "привести"],
   },
   {
     type: "data_sanitization",
@@ -68,7 +69,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Продолжить процесс через заданное время",
     category: "flow",
     icon: "clock",
-    keywords: ["delay", "sleep", "timer"],
+    keywords: ["delay", "sleep", "timer", "пауза", "таймер", "задержка"],
   },
   {
     type: "approval",
@@ -84,7 +85,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Разделить поток на ветки «да» и «нет»",
     category: "flow",
     icon: "diamond",
-    keywords: ["if", "ветка", "branch"],
+    keywords: ["if", "ветка", "branch", "если", "вариант", "развилка"],
   },
   {
     type: "loop",
@@ -124,7 +125,7 @@ export const processNodeTools: ProcessNodeTool[] = [
     description: "Сохранить результат процесса в файл",
     category: "output",
     icon: "box",
-    keywords: ["file", "save", "result", "output"],
+    keywords: ["file", "save", "result", "output", "файл", "скачать", "выгрузка"],
   },
   {
     type: "end",
@@ -144,10 +145,35 @@ const categoryLabels: Record<ProcessNodeTool["category"], string> = {
   output: "Результаты",
 };
 
+export interface InsertionPointProps {
+  choices: { id: string; label: string }[];
+  value: string | null;
+  onChange: (value: string | null) => void;
+}
+
+export function InsertionPointField({ choices, value, onChange }: InsertionPointProps) {
+  if (!choices.length) return null;
+  return (
+    <label className="process-insertion">
+      Место вставки
+      <select value={value ?? ""} onChange={(event) => onChange(event.target.value || null)}>
+        {choices.map(({ id, label }) => (
+          <option key={id} value={id}>
+            {label}
+          </option>
+        ))}
+        <option value="">Отдельный шаг без связей</option>
+      </select>
+    </label>
+  );
+}
+
 interface ProcessNodePickerProps {
   open: boolean;
   position: { x: number; y: number } | null;
   excludedTypes?: ProcessNodeType[];
+  insertAfter?: string;
+  insertion?: InsertionPointProps;
   onSelect: (type: ProcessNodeType) => void;
   onClose: () => void;
 }
@@ -156,58 +182,82 @@ export function ProcessNodePicker({
   open,
   position,
   excludedTypes = [],
+  insertAfter,
+  insertion,
   onSelect,
   onClose,
 }: ProcessNodePickerProps) {
   const [query, setQuery] = useState("");
-  const picker = useRef<HTMLElement>(null);
-  useModalFocus(open, picker, onClose);
-  useEffect(() => {
-    if (open) setQuery("");
-  }, [open]);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const visible = open && Boolean(position);
+
+  useModalFocus(visible, dialogRef, onClose);
+  useLayoutEffect(() => {
+    if (visible) setQuery("");
+  }, [visible]);
 
   const excluded = useMemo(() => new Set(excludedTypes), [excludedTypes]);
-  const normalizedQuery = query.trim().toLocaleLowerCase("ru");
-  const filtered = useMemo(() => processNodeTools.filter((tool) => {
-    if (excluded.has(tool.type)) return false;
-    if (!normalizedQuery) return true;
-    return [tool.label, tool.description, ...tool.keywords]
-      .some((value) => value.toLocaleLowerCase("ru").includes(normalizedQuery));
-  }), [excluded, normalizedQuery]);
+  const terms = searchTerms(query);
+  const filtered = processNodeTools.filter(
+    (tool) =>
+      !excluded.has(tool.type) && matchesSearch([tool.label, tool.description, ...tool.keywords].join(" "), terms),
+  );
 
   if (!open || !position) return null;
 
   const style = {
     left: Math.min(Math.max(12, position.x), Math.max(12, window.innerWidth - 348)),
-    top: Math.min(Math.max(12, position.y), Math.max(12, window.innerHeight - 480)),
+    top: Math.min(Math.max(12, position.y), Math.max(12, window.innerHeight - 532)),
   };
 
   return (
-    <>
-      <div className="process-node-picker__backdrop" aria-hidden="true" onClick={onClose} />
-      <section ref={picker} role="dialog" aria-modal="true" tabIndex={-1} className="process-node-picker" style={style} aria-label="Добавление шага">
-        <header>
-          <div className="process-node-picker__search">
-            <Icon name="search" size={16} />
-            <input
-              data-autofocus
-              value={query}
-              placeholder="Найти шаг…"
-              aria-label="Поиск шага"
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && filtered[0]) onSelect(filtered[0].type);
-              }}
-            />
-            <button type="button" className="icon-button" aria-label="Закрыть каталог шагов" onClick={onClose}>
-              <Icon name="close" size={16} />
-            </button>
-          </div>
-        </header>
-        <div className="process-node-picker__body">
-          {filtered.length === 0 ? (
-            <div className="process-node-picker__empty">Шаги не найдены</div>
-          ) : (["trigger", "agent", "data", "flow", "output"] as const).map((category) => {
+    <dialog
+      ref={dialogRef}
+      className="process-node-picker"
+      style={style}
+      aria-label="Добавление шага"
+      onCancel={onClose}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom
+        )
+          onClose();
+      }}
+    >
+      <header>
+        {insertion ? (
+          <InsertionPointField {...insertion} />
+        ) : (
+          insertAfter && <p className="process-node-picker__after">После шага «{insertAfter}»</p>
+        )}
+        <div className="process-node-picker__search">
+          <Icon name="search" size={16} />
+          <input
+            data-autofocus
+            value={query}
+            placeholder="Найти шаг…"
+            aria-label="Поиск шага"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && terms.length && filtered[0])
+                onSelect(filtered[0].type);
+            }}
+          />
+          <button className="icon-button" type="button" aria-label="Закрыть каталог шагов" onClick={onClose}>
+            <Icon name="close" size={17} />
+          </button>
+        </div>
+      </header>
+      <div className="process-node-picker__body">
+        {filtered.length === 0 ? (
+          <div className="process-node-picker__empty">Шаги не найдены</div>
+        ) : (
+          (["trigger", "agent", "data", "flow", "output"] as const).map((category) => {
             const tools = filtered.filter((tool) => tool.category === category);
             if (tools.length === 0) return null;
             return (
@@ -218,15 +268,18 @@ export function ProcessNodePicker({
                     <span className={`process-node-picker__icon process-node-picker__icon--${tool.type}`}>
                       <Icon name={tool.icon} size={18} />
                     </span>
-                    <span><strong>{tool.label}</strong><small>{tool.description}</small></span>
+                    <span>
+                      <strong>{tool.label}</strong>
+                      <small>{tool.description}</small>
+                    </span>
                     <Icon name="chevron" size={14} />
                   </button>
                 ))}
               </div>
             );
-          })}
-        </div>
-      </section>
-    </>
+          })
+        )}
+      </div>
+    </dialog>
   );
 }

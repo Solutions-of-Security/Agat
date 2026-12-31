@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { recoveryTarget } from "../scenarioPreflight";
 
 export function useRecoveryTarget() {
@@ -8,7 +8,7 @@ export function useRecoveryTarget() {
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
   }, []);
-  return recoveryTarget(hash);
+  return useMemo(() => recoveryTarget(hash), [hash]);
 }
 
 export function useRecoveryFocus(id: string | null, revision?: unknown) {

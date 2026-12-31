@@ -125,3 +125,14 @@ test("invalid storage cannot invent a recovery or break the drawer", () => {
     assert.equal(observe("a", overviewAt(1, true)), null);
   }
 });
+
+test("история запроса не создаёт новое согласование после решения и не скрывает отказы", () => {
+  const events = ["approval.requested", "mcp.approval.requested", "approval.rejected"].map((type, index) => ({
+    id: index + 1, type, runId: run.id, stageId: "stage-1", nodeId: null, level: "warn" as const,
+    message: type, data: null, createdAt: "2026-08-31T12:00:00.000Z",
+  }));
+  const items = buildNotifications({ generatedAt: run.updatedAt, runs: [run], approvals: [], events });
+  assert.deepEqual(items.map((item) => item.id), ["event:3"]);
+  assert.equal(items[0]?.title, "Запрос отклонён");
+  assert.equal(items[0]?.targetView, "runs");
+});

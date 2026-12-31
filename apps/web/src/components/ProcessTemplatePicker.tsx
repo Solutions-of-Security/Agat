@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { Agent, ProcessTemplateCatalog } from "../types";
 import { filterProcessTemplates, type CatalogProcessTemplate } from "../processTemplates";
@@ -16,6 +16,12 @@ interface ProcessTemplatePickerProps {
 export function ProcessTemplatePicker({ catalog, selected, agents, bindings, disabled, onSelect, onBindingChange }: ProcessTemplatePickerProps) {
   const [categoryId, setCategoryId] = useState("");
   const [query, setQuery] = useState("");
+  const detail = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!selected) return;
+    detail.current?.focus({ preventScroll: true });
+    detail.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   const matches = filterProcessTemplates(catalog.templates, categoryId, query);
   const category = catalog.categories.find((item) => item.id === categoryId);
   const selectedCategory = catalog.categories.find((item) => item.id === selected?.categoryId);
@@ -43,13 +49,13 @@ export function ProcessTemplatePicker({ catalog, selected, agents, bindings, dis
             aria-pressed={selected?.id === template.id} disabled={disabled} onClick={() => onSelect(template)}>
             <strong>{template.name}</strong>
             <span>{template.description}</span>
-            <small>{template.roles.length ? `${template.stages.length} этапа с агентами` : "Локально, без модели"} · v{template.version}</small>
+            <small>{template.roles.length ? `Этапов с агентами · ${template.stages.length}` : "Локально, без модели"} · v{template.version}</small>
           </button>
         ))}
         {matches.length === 0 ? <p className="process-template-picker__caption">По этому запросу шаблонов нет. Измените категорию или поиск.</p> : null}
       </div>
       {selected ? (
-        <div className="process-template-detail" aria-label="Выбранный шаблон">
+        <div className="process-template-detail" role="region" aria-label="Выбранный шаблон" ref={detail} tabIndex={-1}>
           <h3>{selected.name}</h3>
           <p className="process-template-picker__caption">{selectedCategory?.name} · Ответственный: {selected.ownerRole}</p>
           <p><strong>Результат:</strong> {selected.outcome}</p>
@@ -71,8 +77,8 @@ export function ProcessTemplatePicker({ catalog, selected, agents, bindings, dis
           <div className="process-template-picker__bindings">
             {selected.roles.map((role) => (
               <label className="field" key={role.id}>
-                <span>{role.name}</span>
-                <select id={`template-role-${role.id}`} value={bindings[role.id] ?? ""} onChange={(event) => onBindingChange(role.id, event.target.value)} disabled={disabled}>
+                <span id={`template-label-${role.id}`}>{role.name}</span>
+                <select aria-labelledby={`template-label-${role.id}`} id={`template-role-${role.id}`} value={bindings[role.id] ?? ""} onChange={(event) => onBindingChange(role.id, event.target.value)} disabled={disabled}>
                   <option value="">Назначить позже в редакторе</option>
                   {agents.map((agent) => <option value={agent.id} key={agent.id}>{agent.name}</option>)}
                 </select>

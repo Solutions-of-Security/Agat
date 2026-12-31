@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { matchesSearch, searchTerms } from "../searchText";
 
 import { documentIndexLabel, knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import type { workspaceCapabilities } from "../navigation";
@@ -27,6 +28,7 @@ interface KnowledgePageProps {
   agents: Agent[];
   nodes: ComputeNode[];
   access: Pick<ReturnType<typeof workspaceCapabilities>, "canDesign" | "canCreateRuns" | "canReviewExtraction" | "canExportKnowledge" | "canChangeMemory" | "canReadMemoryHistory">;
+  onRun: (collectionId: string) => void;
   onChanged: () => Promise<void>;
 }
 
@@ -54,7 +56,7 @@ function downloadBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-export function KnowledgePage({ overview, projectId, agents, nodes, access, onChanged }: KnowledgePageProps) {
+export function KnowledgePage({ overview, projectId, agents, nodes, access, onRun, onChanged }: KnowledgePageProps) {
   const recovery = useRecoveryTarget();
   const requestAction = useActionDialog();
   const [snapshot, setSnapshot] = useState<KnowledgeSnapshot | null>(null);
@@ -83,7 +85,12 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const fileReadId = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const [documentMediaType, setDocumentMediaType] = useState("text/plain");
-  useRecoveryFocus(recovery.get("collectionId") ? `knowledge-${recovery.get("collectionId")}` : null, snapshot);
+  const [fileName, setFileName] = useState("");
+  const textBeforeFile = useRef<{ name: string; content: string; mediaType: string } | null>(null);
+  const [collectionQuery, setCollectionQuery] = useState("");
+  const canIngest = !busy && !fileReading && !fileError && Boolean(documentBase64 || documentContent.trim());
+  const targetCollection = recovery.get("collectionId");
+  useRecoveryFocus(targetCollection ? `knowledge-${targetCollection}` : null, collectionQuery || snapshot);
 
   const memoryRevision = `${overview.counts.activeMemory}:${overview.memoryRevision ?? ""}`;
   const loadedMemoryRevision = snapshot && `${snapshot.counts.activeMemory}:${snapshot.memoryRevision ?? ""}`;
@@ -91,9 +98,13 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   useLayoutEffect(() => { expectedRevision.current = memoryRevision; }, [memoryRevision]);
   const revision = `${overview.counts.collections}:${overview.counts.documents}:${overview.counts.embeddedChunks}:${overview.counts.pendingJobs}:${memoryRevision}:${overview.collections.map(collectionRevision).join(",")}`;
   const embeddingModels = useMemo(
-    () => [...new Set(nodes.flatMap((node) => node.embeddingModels))].sort(),
+    () => [...new Set([...nodes.filter((node) => node.status === "online"), ...nodes].flatMap((node) => node.embeddingModels))],
     [nodes],
   );
+  useRecoveryFocus(ingestCollectionId ? `ingest-${ingestCollectionId}` : null, snapshot ?? overview);
+  useEffect(() => {
+    if (targetCollection) setCollectionQuery("");
+  }, [targetCollection]);
   const { canDesign: canManage, canCreateRuns: canSaveMemory, canExportKnowledge: canExport } = access;
   const activeRequest = useRef<AbortController | null>(null);
   const [memoryReadBlocked, setMemoryReadBlocked] = useState(false);
@@ -170,20 +181,20 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     if (retryWithOverview.current && !awaitingSnapshot) void refreshDetailed();
   }, [overview, refreshDetailed, awaitingSnapshot]);
 
-  async function mutate(kind: KnowledgeWrite, action: () => Promise<unknown>, after?: () => void, onRejected?: (message: string, cause: unknown) => void) {
+  async function mutate<T>(kind: KnowledgeWrite, action: () => Promise<T>, after?: (value: T) => void, onRejected?: (message: string, cause: unknown) => void) {
     if (!current()) return;
     let saved = false;
     setWriting(kind);
     setError(null);
     setUploadNotice(null);
     try {
-      await action();
+      const result = await action();
       if (!current()) return;
       saved = true;
       // A newer overview can abort our refresh and start another one.
       // Only a successful post-write snapshot makes old actions safe again.
       setAwaitingSnapshot(true);
-      after?.();
+      after?.(result);
       await Promise.all([refreshDetailed(), onChanged()]);
     } catch (requestError) {
       if (!current()) return;
@@ -198,7 +209,22 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     }
   }
 
+  function openDocumentForm(id: string) {
+    if (ingestCollectionId === id) {
+      document.getElementById(`ingest-${id}`)?.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (ingestCollectionId && (documentContent || documentName || documentBase64 || fileReading)) {
+      setError("Завершите добавление документа в открытую коллекцию или закройте его форму.");
+      return;
+    }
+    resetDocumentForm();
+    setIngestCollectionId(id);
+  }
+
   function resetDocumentForm() {
+    textBeforeFile.current = null;
+    setFileName("");
     fileReadId.current += 1;
     if (fileInput.current) fileInput.current.value = "";
     setFileError(null);
@@ -215,9 +241,15 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
 
   function ingestDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!ingestCollectionId || busy || fileReading || fileError !== null) return;
+    if (!ingestCollectionId || !canIngest) return;
     const data = new FormData(event.currentTarget);
-    const metadata = { name: documentName, sourceUri: String(data.get("sourceUri") ?? ""), mediaType: documentMediaType };
+    const collectionName = overview.collections.find((item) => item.id === ingestCollectionId)?.name ?? "Документ";
+    const automaticName = `${collectionName} · ${new Date().toLocaleString("ru-RU")}`;
+    const metadata = {
+      name: documentName.trim() || automaticName,
+      sourceUri: String(data.get("sourceUri") ?? ""),
+      mediaType: documentMediaType,
+    };
     void mutate("document", async () => {
       const document = documentBase64 !== null
         ? await api.uploadKnowledgeDocument(ingestCollectionId, { ...metadata, contentBase64: documentBase64 })
@@ -238,7 +270,10 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     const readId = ++fileReadId.current;
     // Keep editable text until its replacement is readable. A previous binary
     // attachment must never outlive its selection in the native file input.
-    if (documentBase64 !== null) clearDocumentFields();
+    if (documentBase64 !== null) {
+      clearDocumentFields();
+      setFileName("");
+    }
     if (!file) {
       setFileReading(false);
       return;
@@ -249,6 +284,8 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     try {
       const selection = await readKnowledgeFile(file);
       if (readId !== fileReadId.current) return;
+      textBeforeFile.current ??= { name: documentName, content: documentContent, mediaType: documentMediaType };
+      setFileName(file.name);
       setDocumentName(selection.name);
       setDocumentMediaType(selection.mediaType);
       setDocumentBase64("contentBase64" in selection ? selection.contentBase64 : null);
@@ -260,6 +297,16 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         ? reason.message : "Не удалось прочитать файл. Выберите его снова.");
     } finally {
       if (readId === fileReadId.current) setFileReading(false);
+    }
+  }
+
+  function removeDocumentFile() {
+    const previous = textBeforeFile.current;
+    resetDocumentForm();
+    if (previous) {
+      setDocumentName(previous.name);
+      setDocumentContent(previous.content);
+      setDocumentMediaType(previous.mediaType);
     }
   }
 
@@ -359,6 +406,20 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const memoryUnavailable = memoryReadBlocked || snapshotStale || snapshotProjectId !== projectId || loadedMemoryRevision !== memoryRevision;
   const previewId = recovery.get("documentId");
   const creatingCollection = createOpen && canManage;
+  const search = searchTerms(collectionQuery);
+  const visibleCollections = data.collections.filter(
+    (collection) =>
+      collection.id === ingestCollectionId ||
+      !search.length ||
+      matchesSearch(
+        [
+          collection.name,
+          collection.description,
+          ...data.documents.filter((document) => document.collectionId === collection.id).map((doc) => doc.name),
+        ].join(" "),
+        search,
+      ),
+  );
   // Worker heartbeats change independently of the document revision. Use the
   // project overview without invalidating the open archive page or draft.
   const workerCounts = new Map(overview.collections.map(item => [item.id, item.embeddingWorkers]));
@@ -368,7 +429,8 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       <div className="page-title page-title--section knowledge-page__title">
         <div>
           <h1>Локальные знания</h1>
-          <p>Соберите документы проекта в коллекции, чтобы находить ответы со ссылками на источник.</p>
+          <p>Документы и память агентов этого проекта</p>
+          <p className="knowledge-locality"><strong>Известных моделей · {embeddingModels.length}</strong> · Поиск и индексация работают локально</p>
         </div>
         <div className="knowledge-page__actions">
           {canSaveMemory ? <button className="button button--secondary" type="button" aria-expanded={sanitizationOpen} onClick={() => setSanitizationOpen(value => !value)}>
@@ -389,20 +451,29 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       {sanitizationOpen && canSaveMemory ? <DataSanitizationPanel key={projectId} collections={data.collections} canManage={canManage}
         onChanged={async () => { await Promise.all([refreshDetailed(), onChanged()]); }} onClose={() => setSanitizationOpen(false)} /> : null}
 
-      <div className="live-source knowledge-locality">
-        <span><i />Локальный поиск</span>
-        <p>Узел строит индекс своей моделью. Координатор хранит фрагменты и векторы.</p>
-        <strong>Известных моделей · {embeddingModels.length}</strong>
-      </div>
 
       <section className="knowledge-summary" aria-label="Состояние локальной базы знаний">
-        <div><strong>{data.counts.collections}</strong><span>коллекций</span></div>
-        <div><strong>{data.counts.documents}</strong><span>документов</span></div>
-        <div><strong>{data.counts.embeddedChunks}/{data.counts.chunks}</strong><span>фрагментов в индексе</span></div>
-        <div><strong>{data.counts.activeMemory}</strong><span>записей памяти</span></div>
+        <div>
+          <span>Коллекции</span>
+          <strong>{data.counts.collections}</strong>
+        </div>
+        <div>
+          <span>Документы</span>
+          <strong>{data.counts.documents}</strong>
+        </div>
+        <div>
+          <span>В индексе</span>
+          <strong>
+            {data.counts.embeddedChunks}/{data.counts.chunks}
+          </strong>
+        </div>
+        <div>
+          <span>Записи памяти</span>
+          <strong>{data.counts.activeMemory}</strong>
+        </div>
       </section>
 
-      {error ? <button className="connection-toast knowledge-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
+      {error ? <button className="knowledge-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
       {(awaitingSnapshot || snapshotStale) && !loading ? <div className="knowledge-pages" role="status">
         {awaitingSnapshot ? "Изменения сохранены. Чтобы продолжить, обновите список документов."
           : "Сведения о документах могут быть устаревшими. Обновите список, чтобы проверить индексацию."}
@@ -415,12 +486,18 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         requestedProjectId={recovery.get("projectId")} chunkId={recovery.get("chunkId")} expectedSha256={recovery.get("sha256")}
         pageNumber={Number(recovery.get("page") || 1)} collections={data.collections}
         canReview={access.canReviewExtraction}
+          fromRunId={recovery.get("fromRunId")}
+          onRun={canSaveMemory && !busy ? onRun : undefined}
         onReviewed={async () => { await Promise.all([refreshDetailed(), onChanged()]); }}
         onClose={() => { window.location.hash = "#knowledge"; }} /> : null}
 
       {creatingCollection ? (
         <KnowledgeCollectionForm models={embeddingModels} busy={busy} creating={writing === "collection"} onClose={() => setCreateOpen(false)}
-          onCreate={(input, onRejected) => void mutate("collection", () => api.createKnowledgeCollection(input), () => setCreateOpen(false), onRejected)} />
+          onCreate={(input, onRejected) => void mutate("collection", () => api.createKnowledgeCollection(input), (collection) => {
+            setCreateOpen(false);
+            setCollectionQuery("");
+            if (!ingestCollectionId) openDocumentForm(collection.id);
+          }, onRejected)} />
       ) : null}
 
       {memoryOpen && canSaveMemory ? (
@@ -446,8 +523,21 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         </section>
       )}
       {data.collections.length > 0 && (
-        <section className="knowledge-collection-list" aria-label="Knowledge collections">
-          {data.collections.map((collection) => {
+        <section className="knowledge-collection-list" aria-label="Коллекции знаний">
+          {(data.collections.length > 1 || collectionQuery) && (
+            <label className="search-field">
+              <Icon name="search" size={18} />
+              <input
+                type="search"
+                aria-label="Поиск по коллекциям и документам"
+                placeholder="Коллекция или документ"
+                value={collectionQuery}
+                onChange={(event) => setCollectionQuery(event.target.value)}
+              />
+            </label>
+          )}
+          {!visibleCollections.length && <p className="empty-state">По этому запросу коллекций нет.</p>}
+          {visibleCollections.map((collection) => {
             const documents = data.documents.filter((document) => document.collectionId === collection.id);
             const workers = workerCounts.get(collection.id) ?? collection.embeddingWorkers;
             const progress = collection.chunkCount === 0 ? 0 : Math.floor(100 * collection.embeddedChunks / collection.chunkCount);
@@ -463,7 +553,31 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                     <i />{workers > 0 ? `Узлов с моделью · ${workers}` : "Нет узла с моделью"}
                   </span>
                   <div className="knowledge-collection__actions">
-                    <button className="button button--secondary" type="button" disabled={!canManage || busy} onClick={() => { resetDocumentForm(); setIngestCollectionId(collection.id); }}><Icon name="plus" size={14} />Документ</button>
+                    {canSaveMemory &&
+                      collection.chunkCount > 0 && !collection.failedDocuments &&
+                      collection.embeddedChunks === collection.chunkCount && (
+                        <button
+                          className="button button--secondary"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onRun(collection.id)}
+                        >
+                          <Icon name="play" size={16} />
+                          Запуск с коллекцией
+                        </button>
+                      )}
+                    {canManage && (
+                      <button
+                        className="button button--secondary"
+                        type="button"
+                        disabled={busy}
+                        aria-expanded={ingestCollectionId === collection.id}
+                        onClick={() => openDocumentForm(collection.id)}
+                      >
+                        <Icon name="plus" size={14} />
+                        Документ
+                      </button>
+                    )}
                     <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeCollection(collection.id, collection.name)} aria-label={`Удалить коллекцию ${collection.name}`}><Icon name="trash" size={16} /></button>
                   </div>
                 </header>
@@ -488,26 +602,111 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                 )}
 
                 {ingestCollectionId === collection.id ? (
-                  <form className="knowledge-ingest" onSubmit={ingestDocument}>
-                    <header><strong>Добавить документ</strong><button className="icon-button" type="button" onClick={() => { resetDocumentForm(); setIngestCollectionId(null); }} aria-label="Закрыть"><Icon name="close" size={17} /></button></header>
-                    <div className="knowledge-form__grid">
-                      <label className="field"><span>Название</span><input required readOnly={fileReading} maxLength={180} value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="Privacy policy.md" /></label>
-                      <label className="field"><span>Source URI</span><input name="sourceUri" maxLength={2_048} placeholder="agat://handbook/privacy" /></label>
-                      <label className="field"><span>Media type</span><input required readOnly={fileReading || documentBase64 !== null} maxLength={120} value={documentMediaType} onChange={(event) => setDocumentMediaType(event.target.value)} /></label>
-                      <label className="field knowledge-file"><span>PDF, DOCX, CSV, XLSX до 5 МиБ · текст UTF-8 до 2 МБ</span>
-                        <input ref={fileInput} disabled={busy} type="file" aria-invalid={fileError !== null}
-                          aria-describedby={fileError !== null ? fileErrorId : undefined} accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/*,.pdf,.docx,.xlsx,.md,.txt,.csv,.json" onChange={(event) => void readDocumentFile(event)} /></label>
+                  <form
+                    className="knowledge-ingest"
+                    tabIndex={-1}
+                    id={`ingest-${collection.id}`}
+                    onSubmit={ingestDocument}
+                  >
+                    <header>
+                      <strong>Добавить документ</strong>
+                      <button
+                        className="icon-button"
+                        type="button"
+                        onClick={() => {
+                          resetDocumentForm();
+                          setIngestCollectionId(null);
+                        }}
+                        aria-label="Закрыть"
+                      >
+                        <Icon name="close" size={17} />
+                      </button>
+                    </header>
+                    <div className="knowledge-upload">
+                      <label className="knowledge-file">
+                        <Icon name="publish" size={18} />
+                        <span>{fileReading ? "Читаем файл…" : fileName ? "Заменить файл" : "Выбрать файл"}</span>
+                        <input
+                          disabled={busy}
+                          type="file"
+                          aria-label={fileName ? "Заменить файл" : "Выбрать файл"}
+                          ref={fileInput}
+                          aria-invalid={fileError !== null}
+                          aria-describedby={fileError !== null ? fileErrorId : "knowledge-file-hint"}
+                          accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/*,.pdf,.docx,.xlsx,.md,.txt,.csv,.json"
+                          onChange={(event) => void readDocumentFile(event)}
+                        />
+                      </label>
+                      <small id="knowledge-file-hint">PDF, DOCX, CSV или XLSX до 5 МиБ, текст UTF-8 до 2 МБ</small>
+                      {fileName && (
+                        <div className="knowledge-upload__selection">
+                          <span role="status">{fileName}</span>
+                          <button className="icon-button" type="button" disabled={busy || fileReading}
+                            aria-label="Убрать файл" onClick={removeDocumentFile}>
+                            <Icon name="close" size={17} />
+                          </button>
+                        </div>
+                      )}
+                      {fileError && (
+                        <div className="knowledge-upload__error" id={fileErrorId} role="alert">
+                          <span>{fileError}</span>
+                          <button type="button" onClick={() => setFileError(null)}>
+                            {fileName ? "Оставить прежний файл" : "Вернуться к тексту"}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    {fileError !== null && (
-                      <div className="knowledge-file-error">
-                        <span role="alert" id={fileErrorId}>{fileError}</span>
-                        <button className="button button--secondary" type="button" onClick={() => setFileError(null)}>
-                          {documentContent || documentName ? "Вернуться к черновику" : "Ввести текст"}
-                        </button>
-                      </div>
+                    {documentBase64 !== null ? (
+                      <p>Файл выбран. После загрузки откроется предпросмотр извлечённого текста.</p>
+                    ) : (
+                      <label className="field">
+                        <span>Текст</span>
+                        <textarea
+                          required
+                          rows={4}
+                          maxLength={2_000_000}
+                          readOnly={fileReading || busy}
+                          value={documentContent}
+                          onChange={(event) => setDocumentContent(event.target.value)}
+                          placeholder="Вставьте текст или выберите файл"
+                        />
+                      </label>
                     )}
-                    {documentBase64 !== null ? <p>Файл выбран. После загрузки откроется предпросмотр извлечённого текста.</p> : <label className="field"><span>Текст</span><textarea required readOnly={fileReading} rows={7} maxLength={2_000_000} value={documentContent} onChange={(event) => setDocumentContent(event.target.value)} placeholder="Вставьте текст или выберите файл" /></label>}
-                    <footer><small>Разбор выполняется локально. PDF/DOCX требуют проверки извлечённого текста перед индексацией. Для CSV нужен UTF-8, для XLSX — копия без формул и макросов. Даты и форматирование ячеек не интерпретируются. PDF-сканы требуют OCR.</small><button className="button button--primary" type="submit" disabled={busy || fileReading || fileError !== null}>{fileReading ? "Читаем файл…" : writing === "document" ? "Разбираем документ…" : "Загрузить и разобрать"}</button></footer>
+                    <label className="field">
+                      <span>Название документа</span>
+                      <input
+                        maxLength={180}
+                        readOnly={fileReading || busy}
+                        value={documentName}
+                        onChange={(event) => setDocumentName(event.target.value)}
+                        placeholder="Подставится автоматически"
+                      />
+                    </label>
+                    <details className="knowledge-form__advanced">
+                      <summary>Ссылка на источник и формат</summary>
+                      <div className="knowledge-form__grid">
+                        <label className="field">
+                          <span>Ссылка на источник</span>
+                          <input name="sourceUri" maxLength={2_048} placeholder="agat://handbook/privacy" />
+                        </label>
+                        <label className="field">
+                          <span>Тип содержимого</span>
+                          <input
+                            required
+                            readOnly={documentBase64 !== null || fileReading || busy}
+                            maxLength={120}
+                            value={documentMediaType}
+                            onChange={(event) => setDocumentMediaType(event.target.value)}
+                          />
+                        </label>
+                      </div>
+                    </details>
+                    <footer>
+                      <small>Текст извлекается локально. Для PDF и DOCX проверьте извлечённый текст перед индексацией. Для сканов нужен OCR.</small>
+                      <button className="button button--primary" type="submit" disabled={!canIngest}>
+                        {fileReading ? "Читаем файл…" : writing === "document" ? "Разбираем документ…" : "Загрузить и индексировать"}
+                      </button>
+                    </footer>
                   </form>
                 ) : null}
 

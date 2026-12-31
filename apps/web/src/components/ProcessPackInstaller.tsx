@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { activeProjectId } from "../lib/auth";
 import { reportObservation } from "../reportUsage";
 import { api } from "../lib/api";
-import type { AgatRole, KnowledgeCollection } from "../types";
+import type { AgatRole, KnowledgeCollection, ComputeNode } from "../types";
 import { isDocumentReportVersion, type ProcessPackCatalog, type ProcessPackHistoryEntry, type ProcessPackPreview } from "../processPacks";
 import { scenarioStartAllowed } from "../scenarioPreflight";
 import { sameInstallation } from "../reportTasks";
@@ -18,7 +18,9 @@ const changeNames: Record<string, string> = { roles: "Роли и инструк
   schemas: "Правила входа и результата", process: "Шаги процесса", policies: "Ограничения и согласование", profile: "Профиль выполнения",
   evaluation: "Проверка качества", model: "Модель", knowledgeCollectionIds: "Выбранные коллекции" };
 
-export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, onRun }: {
+export function ProcessPackInstaller({ roles, nodes, canExecute, onBusy, onClose, onInstalled, onRun }: {
+  nodes: ComputeNode[];
+  onBusy: (busy: boolean) => void;
   canExecute: boolean;
   roles: AgatRole[]; onClose: () => void; onInstalled: () => void; onRun: (runId: string) => void | Promise<void>;
 }) {
@@ -44,7 +46,15 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   const pack = releases.find(release => release.version === version) ?? null;
   const ownDocuments = pack?.knowledge.mode === "project_collections";
   const canPreview = Boolean(pack && model.trim() && (!ownDocuments || (collectionIds.length > 0 && collectionIds.length <= 20)));
-  const key = JSON.stringify([pack?.id, pack?.version, pack?.manifestSha256, model, collectionIds, attempt]);
+  const available = nodes.filter((node) => node.status === "online" && node.agentRuntimes.includes("single"));
+  const choices = [...new Set(available.flatMap((node) => node.models))];
+  const resources = available.map((node) => [node.id, node.models, node.embeddingModels]);
+  useEffect(() => {
+    onBusy(working || submitting);
+    return () => onBusy(false);
+  }, [working, submitting, onBusy]);
+
+  const key = JSON.stringify([pack?.id, pack?.version, pack?.manifestSha256, model, collectionIds, attempt, resources]);
   const preview = catalogState === "ready" && response?.key === key ? response.value : null;
   const installation = preview?.installation ?? pack?.installation;
   const active = preview ? preview.activeInstallation : catalog?.activeInstallation;
@@ -86,7 +96,11 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       setCatalog({ ...value, releases: supported }); setCollections(knowledge.collections); setHistory(records.history); setVersion(selected.version);
       setAttempt(current => current + 1);
       if (!catalog || selected.installation) {
-        setModel(selected.installation?.model ?? selected.defaults.model);
+        const ready = [...new Set(available
+          .filter((node) => node.embeddingModels.includes(selected.defaults.embeddingModel))
+          .flatMap((node) => node.models))];
+        const detected = ready.length === 1 && !choices.includes(selected.defaults.model) ? ready[0] : undefined;
+        setModel(selected.installation?.model ?? detected ?? selected.defaults.model);
         setCollectionIds(selected.knowledge.mode === "project_collections" ? selected.installation?.knowledgeCollectionIds ?? [] : []);
       }
     }).catch((cause: unknown) => {
@@ -215,7 +229,9 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       ? "Экспериментальный профиль. Заголовки нужны в первой строке. Для каждого периода нужна одна строка по группе. Модель должна сослаться на найденные фрагменты. Координатор дополнительно проверит выбранные таблицы на дубликаты."
       : pack.limitations}</p></details>
     {!ownDocuments ? <details><summary>Учебные данные и ожидаемые расчёты</summary><p>{pack.sample.input}</p>{pack.knowledge.documents.map(document => <div key={document.sourceUri}><strong>{document.name}</strong><pre>{document.content}</pre></div>)}<p>{pack.sample.expected}</p></details> : null}
-    <label className="field"><span>{modelLabel}</span><input aria-label={modelLabel} value={model} maxLength={100} disabled={busy || Boolean(installation)} onChange={event => setModel(event.target.value)} /><small>Укажите точное имя модели на worker.{!ownDocuments ? ` Embeddings: ${pack.defaults.embeddingModel}.` : " Модели embeddings зависят от выбранных коллекций."}</small></label>
+    <label className="field"><span>{modelLabel}</span><input list="pack-models" aria-label={modelLabel} value={model} maxLength={100} disabled={busy || Boolean(installation)} onChange={event => setModel(event.target.value)} />
+      <datalist id="pack-models">{choices.map((choice) => <option key={choice} value={choice} />)}</datalist>
+      <small>Выберите модель из списка или укажите её точное имя на узле.{!ownDocuments ? ` Embeddings: ${pack.defaults.embeddingModel}.` : " Модели embeddings зависят от выбранных коллекций."}</small></label>
     {installation ? <p role="status">Пакет установлен в текущем проекте. Версия процесса: v{installation.processVersion}.</p> : <p>{ownDocuments ? single ? "Установка создаст одного агента и опубликованный процесс с выбранными источниками." : "Установка создаст 3 агента и опубликованный процесс с выбранными источниками." : "Установка создаст 3 агента, коллекцию с 2 документами и опубликованный процесс."} Запуск выполняется отдельно.</p>}
     {preview?.changes.length ? <section className="process-pack__changes" aria-label="Различия версий"><h4>Изменения относительно активной v{active?.version}</h4>
       <ul>{preview.changes.map(change => <li key={change.section}>{changeNames[change.section] ?? change.section}</li>)}</ul>

@@ -6,7 +6,7 @@ import type { KnowledgeSource } from "../types";
 import { KnowledgeLinkedOutput } from "./KnowledgeSources";
 
 interface MdNode { type: string; value?: string; url?: string; children?: MdNode[] }
-function remarkKnowledgeCitations({ sources }: { sources: KnowledgeSource[] }) {
+function remarkKnowledgeCitations({ sources, runId }: { sources: KnowledgeSource[]; runId?: string }) {
   const resolve = createKnowledgeCitationResolver(sources);
   return (tree: MdNode) => {
     const visit = (node: MdNode) => {
@@ -14,7 +14,7 @@ function remarkKnowledgeCitations({ sources }: { sources: KnowledgeSource[] }) {
       node.children = node.children.flatMap((child): MdNode[] => {
         if (child.type !== "text" || typeof child.value !== "string") { visit(child); return [child]; }
         return resolve(child.value).map((part) => part.source
-          ? { type: "link", url: knowledgeSourceHref(part.source), children: [{ type: "text", value: part.text }] }
+          ? { type: "link", url: knowledgeSourceHref(part.source, runId), children: [{ type: "text", value: part.text }] }
           : { type: "text", value: part.text });
       });
     };
@@ -38,17 +38,17 @@ const components: Components = {
   table: ({ children }) => <div className="report-markdown__table" role="region" aria-label="Таблица отчёта" tabIndex={0}><table>{children}</table></div>,
 };
 
-export function ReportMarkdown({ text, sources }: { text: string; sources: KnowledgeSource[] }) {
+export function ReportMarkdown({ text, sources, runId }: { text: string; sources: KnowledgeSource[]; runId?: string }) {
   const plugins = useMemo<NonNullable<ComponentProps<typeof Markdown>["remarkPlugins"]>>(
-    () => [remarkGfm, [remarkKnowledgeCitations, { sources }]], [sources]);
+    () => [remarkGfm, [remarkKnowledgeCitations, { sources, runId }]], [sources, runId]);
   const allowedHrefs = useMemo(() => {
     const counts = new Map<string, number>();
     for (const source of sources) counts.set(source.marker, (counts.get(source.marker) ?? 0) + 1);
-    return new Set(sources.filter((source) => counts.get(source.marker) === 1).map(knowledgeSourceHref));
-  }, [sources]);
+    return new Set(sources.filter((source) => counts.get(source.marker) === 1).map((source) => knowledgeSourceHref(source, runId)));
+  }, [sources, runId]);
   if (new TextEncoder().encode(text).byteLength > 200_000) return <>
     <p role="status">Результат слишком велик для форматирования (до 200 000 байт). Исходный текст и скачивание доступны полностью.</p>
-    <KnowledgeLinkedOutput text={text} sources={sources} />
+    <KnowledgeLinkedOutput text={text} sources={sources} runId={runId} />
   </>;
   return <div className="report-markdown">
       <ReportLinks.Provider value={allowedHrefs}>

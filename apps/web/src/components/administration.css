@@ -1,0 +1,184 @@
+/* Infrastructure and integration views share the same gutters and filter controls. */
+.admin-page { container: admin / inline-size; overflow-wrap: anywhere; }
+.admin-page [hidden] { display: none !important; }
+.admin-page :is(section, article, label, input, textarea, select, code) { min-width: 0; }
+.admin-page :is([tabindex="-1"], details) { scroll-margin-block: calc(var(--topbar) + 12px) 28px; }
+.admin-page > .page-title { margin-bottom: 20px; }
+.admin-page :is(.admin-actions, .admin-jumps) { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.admin-hint, .admin-page .ha-alert { border: 1px solid #ebd9b5; padding: 12px 16px; border-radius: 9px; background: #fff8eb; color: #704916; line-height: 1.55; font-size: 14px; }
+.admin-page .ha-alert:not(.ha-alert--warning) { background: #fff4f2; border-color: #efc4bc; color: #a03329; }
+.admin-page .ha-alert svg { flex: none; }
+.admin-page .ha-alert, .admin-page .ha-grid, .admin-page .ha-card, .admin-page .ha-summary,
+.admin-page .fleet-grid, .admin-page .connect-node, .admin-page .local-launcher,
+.admin-page .model-grid, .admin-page .auto-model-band, .admin-page .model-router-card { margin-inline: 0; }
+.admin-page :is(.ha-card, .ha-summary, .fleet-card, .connect-node, .local-launcher, .model-card, .auto-model-band, .model-router-card, .data-model-policies) {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.admin-page :is(.ha-card, .ha-summary, .local-launcher) { overflow: clip; }
+.admin-page :is(.ha-card > header, .model-card > header, .fleet-card__head) { flex-wrap: wrap; gap: 10px; }
+.admin-page :is(.ha-card > header, .model-card > header, .fleet-card__head) > * { min-width: 0; }
+.admin-page :is(.ha-card, .model-card, .fleet-card) :is(small, code, dt, time, em) { font-size: 13px !important; line-height: 1.45; }
+.admin-page .ha-card > p, .admin-page .ha-details > p { padding: 12px 16px; color: var(--muted); line-height: 1.55; }
+.admin-page .ha-details summary { cursor: pointer; color: var(--lime); min-height: 44px; }
+.admin-page .ha-summary strong { font-family: inherit; letter-spacing: -.025em; }
+.admin-page .ha-form .admin-actions { grid-column: 1 / -1; justify-content: end; }
+.admin-page .ha-form .field { justify-content: end; }
+.admin-page .ha-replica-list > div { grid-template-columns: 9px minmax(0, 1fr) auto auto; }
+.admin-page .ha-replica-list code, .admin-page .ha-queue-list code, .admin-page .ha-worker-list code, .admin-page .ha-release-list code { white-space: normal; }
+.admin-page .ha-release-list > div { grid-template-columns: repeat(auto-fit, minmax(min(118px, 100%), 1fr)); }
+.admin-page .ha-card .ha-details summary:hover { text-decoration: underline; }
+.admin-page.ha-page > .page-title { margin-bottom: 0; }
+.admin-page .admin-jumps { gap: 4px; border-bottom: 1px solid var(--line); }
+.admin-page .admin-jumps button { color: var(--lime); padding: 6px 10px; background: none; border: 0; border-radius: 8px; font-weight: 560; text-align: left; }
+.admin-page .admin-jumps button:hover { background: #e3f3ed; }
+.inventory-filters { margin-bottom: 14px; }
+.inventory-filters__bar, .inventory-filters__choices, .inventory-filters__empty { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.inventory-filters__bar { justify-content: space-between; }
+.inventory-filters .search-field { flex: 1 0 min(250px, 100%); max-width: 440px; margin: 0; background: white; padding-inline: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.inventory-filters .search-field:focus-within { border-color: var(--lime); box-shadow: 0 0 0 3px #18755c1f; }
+.inventory-filters .search-field input { width: 100%; padding: 0; border: none; background: transparent; }
+.inventory-filters__choices { gap: 4px; }
+.inventory-filters__choices button { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 6px 12px; color: var(--muted); background: none; border: 1px solid transparent; border-radius: 8px; }
+.inventory-filters__choices button:hover { color: var(--text); background: #eff3f1; }
+.inventory-filters__choices button[aria-pressed="true"] { color: #125c48; background: #e1f6ee; border-color: #c1e5d7; }
+.inventory-filters__choices button span { font-variant-numeric: tabular-nums; font-weight: 600; }
+.inventory-filters > p { margin: 10px 0 0; color: var(--muted); }
+.inventory-filters__empty { padding: 28px 20px; background: white; border: 1px solid var(--line); border-radius: 12px; justify-content: center; }
+.admin-page #worker-setup { margin-block: 16px; }
+.admin-page #worker-setup > * + * { margin-top: 14px; }
+.admin-page .connect-node { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.admin-page .connect-node pre { white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 8px; margin-bottom: 10px; user-select: all; }
+.admin-page .connect-node pre code { white-space: inherit; }
+.admin-page .connect-node p, .admin-page .local-launcher p { line-height: 1.55; }
+.admin-page :is(.fleet-grid,.model-grid) { grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 16px; }
+.admin-page .fleet-card--offline { opacity: 1; }
+.admin-page .fleet-card--sleeping, .admin-page .model-card--unavailable { border-color: #e7d1a9; }
+.admin-page .fleet-card__head > span, .admin-page .fleet-card__identity span { background: var(--bg); border-radius: 6px; }
+.admin-page .fleet-card :is(.fleet-card__models,.fleet-card__tools) { grid-template-columns: minmax(115px, 32%) minmax(0, 1fr); gap: 12px; }
+.admin-page .fleet-card :is(.fleet-card__models,.fleet-card__tools) > div { min-width: 0; flex-wrap: wrap; }
+.admin-page .fleet-card code { white-space: normal; max-width: 100%; }
+.admin-page .fleet-meter :is(b,em) { font-size: 13px; font-weight: 500; }
+.admin-page .model-card h2 { white-space: normal; }
+.admin-page .model-card__links { grid-template-columns: 74px minmax(0, 1fr); }
+.admin-page .model-router-fields { grid-template-columns: repeat(auto-fit,minmax(min(186px, 100%),1fr)); }
+.admin-page :is(.model-router-card footer, .model-card__footer) { flex-wrap: wrap; gap: 10px; }
+.admin-page .model-router-card footer > div { flex-wrap: wrap; }
+.admin-page .data-model-policies .data-policy-notice { background: #f5f8f7; line-height: 1.55; }
+.admin-page .data-deployment { align-items: end; }
+.admin-page .data-deployment select { width: 100%; }
+
+@container admin (max-width: 920px) {
+  .admin-page :is(.ha-grid--two,.ha-grid--release,.connect-node) { grid-template-columns: minmax(0, 1fr); }
+  .inventory-filters .search-field { max-width: none; }
+  .admin-page .ha-form, .admin-page .data-deployment { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-page .ha-worker-list > div { grid-template-columns: 8px minmax(0, 1fr) auto; }
+  .admin-page .ha-worker-list > div > span:nth-of-type(n + 2), .admin-page .ha-worker-list > div > code { grid-column: 2; }
+  .admin-page .ha-worker-list select { grid-column: 3; grid-row: 1 / 3; }
+}
+@container admin (max-width: 620px) {
+  .admin-page .ha-summary { grid-template-columns: repeat(2,minmax(0, 1fr)); }
+  .admin-page .ha-summary > div { padding: 12px; }
+  .admin-page .ha-summary > div:nth-child(even) { border-right: 0; }
+  .admin-page .ha-summary > div:nth-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
+  .admin-page .ha-form, .admin-page .data-deployment { grid-template-columns: 1fr; }
+  .admin-page .admin-jumps, .inventory-filters__choices { display: grid; width: 100%; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .inventory-filters__choices button { padding: 5px 8px; text-align: left; }
+  .admin-page .admin-actions { width: 100%; gap: 8px; align-items: stretch; }
+  .admin-page .admin-actions .button { flex: 1 1 128px; height: auto; padding: 8px; white-space: normal; line-height: 1.3; }
+  .admin-page .ha-replica-list > div { grid-template-columns: 9px 1fr auto; }
+  .admin-page .ha-replica-list time { grid-column: 2 / -1; }
+  .admin-page .ha-queue-list > div { grid-template-columns: minmax(0, 1fr) auto; }
+  .admin-page .model-card dl.model-card__metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-page .model-card dl.model-card__metrics > div:nth-child(even) { border-right: 0; }
+  .admin-page :is(.local-launcher,.connect-node,.fleet-card,.model-card,.data-model-policies,.data-policy-notice) { padding: 14px; }
+  .admin-page .local-launcher { padding: 0; }
+  .admin-page .fleet-card :is(.fleet-card__models,.fleet-card__tools) { grid-template-columns: 1fr; gap: 6px; }
+}
+@container admin (max-width: 370px) {
+  .admin-page .ha-worker-list > div > select { grid-column: 2 / -1; grid-row: auto; }
+  .admin-page .ha-worker-list > div > strong { grid-column: 2 / -1; }
+  .admin-page .model-card__links { grid-template-columns: 1fr; }
+  .admin-page .fleet-card__meters { gap: 5px; }
+}
+
+.admin-page:is(.mcp-page, .a2a-page) { display: flex; flex-direction: column; gap: 16px; }
+.admin-page:is(.mcp-page, .a2a-page) > .page-title { margin-bottom: 4px; }
+.admin-page :is(.mcp-summary,.mcp-server-list,.mcp-policy-card,.mcp-audit,.mcp-banner,.a2a-banner,.a2a-summary,.a2a-endpoints,.a2a-remotes,.a2a-tasks) { margin: 0; min-width: 0; }
+.admin-page :is(.mcp-summary,.mcp-policy-card,.mcp-audit,.mcp-server,.a2a-summary,.a2a-endpoint,.a2a-remotes,.a2a-tasks,.a2a-exchange-info) {
+  border: 1px solid var(--line); border-radius: 12px; background: white;
+}
+.admin-page :is(.mcp-summary, .a2a-summary) span { white-space: normal; }
+.admin-page :is(.mcp-summary, .a2a-summary) strong { font-family: inherit; }
+.admin-page :is(.mcp-banner,.a2a-banner) { border-radius: 10px; font-size: 14px; background: #fff8eb; color: #704916; border-color: #ead9b6; line-height: 1.5; gap: 12px; }
+.admin-page .mcp-banner--error { background: #fff4f2; color: #a03329; border-color: #efc4bc; }
+.admin-page :is(.mcp-banner,.a2a-banner) svg { flex: none; }
+.admin-page :is(.mcp-banner,.a2a-banner) strong + p { margin-top: 3px; }
+.admin-page :is(.mcp-policy-card > header,.a2a-remotes > header,.a2a-tasks > header) { flex-wrap: wrap; }
+.admin-page .mcp-policy-card > header { border-bottom: none; }
+.admin-page #mcp-policy-controls { border-top: 1px solid var(--line); }
+.admin-page .mcp-policy-editor textarea { border-radius: 0; }
+.admin-page #mcp-policy-controls footer { justify-content: end; padding: 14px; border-top: 1px solid var(--line); }
+.admin-page .mcp-server-list > .search-field { width: min(420px, 100%); margin: 0; grid-column: auto; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: white; }
+.admin-page .mcp-server-list > .search-field input { width: 100%; }
+.admin-page .a2a-exchange-info { padding: 0 16px; }
+.admin-page .a2a-exchange-info summary { line-height: 44px; color: var(--lime); cursor: pointer; font-weight: 560; }
+.admin-page .a2a-exchange-info p { padding-bottom: 16px; line-height: 1.6; }
+.admin-page :is(.mcp-server__actions,.a2a-endpoint__actions) { flex-wrap: wrap; gap: 8px; }
+.admin-page .a2a-endpoint :is(p,code,dd,footer > span), .admin-page .a2a-remotes small { white-space: normal; }
+.admin-page .a2a-endpoint__meta { grid-template-columns: repeat(auto-fit,minmax(min(144px,100%),1fr)); }
+.admin-page .a2a-endpoint__meta > div { padding: 12px 14px; }
+.admin-page .a2a-endpoint__meta dd { line-height: 1.55; }
+.admin-page .a2a-endpoint.is-disabled { opacity: 1; }
+.admin-page .a2a-tasks__empty { color: var(--muted); padding: 15px; line-height: 1.6; }
+.admin-page .a2a-remotes > a { margin: 0 14px 12px; }
+.admin-page .a2a-editor .a2a-advanced { display: block; padding: 0 14px; background: #fff; }
+.a2a-editor .a2a-advanced summary { min-height: 46px; padding-block: 12px; cursor: pointer; color: var(--text); font-weight: 580; }
+.a2a-editor .a2a-advanced > :not(summary) { margin-bottom: 14px; }
+.a2a-editor .a2a-checks label { min-width: 0; border-radius: 8px; }
+.a2a-editor .a2a-checks small { font-size: 13px !important; }
+.a2a-editor .a2a-checks :is(input,svg), .a2a-form-note svg { flex: none; }
+.a2a-editor .a2a-collections > label { min-width: 0; }
+.eval-modal .a2a-editor { scroll-padding-block: 90px 76px; }
+.eval-modal .a2a-editor .dialog-actions { position: sticky; bottom: 0; padding: 12px 16px; margin: 0 -16px -16px; border-top: 1px solid var(--line); background: white; z-index: 1; }
+.eval-modal .a2a-editor .dialog-actions button { white-space: normal; height: auto; padding-block: 8px; }
+.credentials-dialog > section { height: min(720px, calc(100dvh - 48px)); }
+.credentials-dialog .credentials-list article { grid-template-columns: 22px minmax(0, 1fr) 44px; }
+.credentials-dialog .credentials-list :is(strong,small) { overflow-wrap: anywhere; white-space: normal; }
+.credentials-dialog :is(p, li, label, button, input, textarea, select, span, strong, legend) { font-size: 14px; line-height: 1.5; }
+.credentials-dialog :is(small,.field-hint) { font-size: 13px; line-height: 1.4; }
+.credentials-form p[role=status] { color: #125c48; background: #e1f6ee; padding: 8px 10px; border-radius: 8px; margin: 0; overflow-wrap: anywhere; }
+.credentials-form :is(input,select,fieldset) { min-width: 0; }
+.credentials-dialog .credential-scope-risks { flex-wrap: wrap; }
+.credentials-dialog .credential-scope-risks label { min-height: 38px; }
+.credentials-form footer { position: sticky; bottom: 0; background: white; padding: 12px 0; z-index: 1; }
+@container admin (max-width: 890px) {
+  .admin-page :is(.a2a-endpoint > header,.mcp-server__head,.a2a-remote-list > article) { grid-template-columns: 42px minmax(0, 1fr) auto; }
+  .admin-page :is(.mcp-server__actions,.a2a-endpoint__actions) { grid-column: 1 / -1; justify-content: flex-start; }
+  .admin-page :is(.a2a-endpoint > footer,.mcp-tool,.mcp-call) { grid-template-columns: minmax(0,1fr) auto; }
+  .admin-page :is(.a2a-endpoint > footer code,.mcp-tool > div:first-child) { grid-column: 1 / -1; }
+}
+@container admin (max-width: 620px) {
+  .admin-page :is(.mcp-policy-editor,.mcp-tool,.mcp-call) { grid-template-columns: minmax(0,1fr); }
+  .admin-page :is(.a2a-endpoint > header,.mcp-server__head,.a2a-remote-list > article) { grid-template-columns: 34px minmax(0, 1fr); }
+  .admin-page :is(.a2a-endpoint__icon,.mcp-server__icon) { width: 34px; height: 34px; }
+  .admin-page :is(.a2a-live,.mcp-health) { grid-column: 2; justify-self: start; }
+  .admin-page :is(.a2a-endpoint > footer,.a2a-endpoint__meta) { grid-template-columns: 1fr 1fr; }
+  .admin-page .a2a-endpoint > footer button { justify-content: end; }
+  .admin-page .a2a-endpoint__actions .button { flex: auto; max-width: 100%; height: auto; white-space: normal; line-height: 1.4; }
+  .admin-page :is(.mcp-banner,.a2a-banner) { align-items: flex-start; }
+  .admin-page #mcp-policy-controls footer { justify-content: stretch; }
+}
+@media (max-width: 720px) {
+  .credentials-dialog > section { height: calc(92dvh - 2px); min-height: 0; }
+  .credentials-dialog .credentials-form { overflow: visible; }
+  .credentials-dialog__body { scroll-padding-bottom: 88px; }
+  .credentials-dialog > section > header { min-height: 62px; padding-inline: 16px; }
+  .credentials-dialog .credentials-list { max-height: 210px; }
+  .credentials-form footer { bottom: 0; }
+  .credentials-dialog .credentials-form, .credentials-dialog .credentials-list { padding: 16px; }
+  .eval-modal .a2a-editor .dialog-actions { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .eval-modal .a2a-editor .dialog-actions .button { min-width: 0 !important; flex: 1 1 100px; padding-inline: 10px; }
+  .eval-modal .a2a-editor .a2a-checks { grid-template-columns: 1fr; }
+}

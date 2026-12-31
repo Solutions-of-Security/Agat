@@ -200,27 +200,27 @@ export function formatAppRoute(view: ViewId, runId: string | null = null, approv
 }
 
 export const primaryNavigation: readonly NavigationItem[] = [
-  { id: "overview", label: "Обзор", icon: "dashboard", roles: ALL_ROLES },
+  { id: "overview", label: "Обзор", icon: "home", roles: ALL_ROLES },
   { id: "runs", label: "Запуски", icon: "runs", roles: ALL_ROLES },
-  { id: "approvals", label: "Согласования", icon: "check", roles: ALL_ROLES },
+  { id: "approvals", label: "Согласования", icon: "approved", roles: ALL_ROLES },
 ];
 
 const creationItems: readonly NavigationItem[] = [
-  { id: "agents", label: "Агенты", icon: "agents", roles: CREATOR_ROLES },
+  { id: "agents", label: "Агенты", icon: "bot", roles: CREATOR_ROLES },
   { id: "processes", label: "Процессы", icon: "workflow", roles: CREATOR_ROLES },
-  { id: "knowledge", label: "Знания", icon: "knowledge", roles: ALL_ROLES },
-  { id: "evals", label: "Качество", icon: "repeat", roles: WORK_ROLES },
+  { id: "knowledge", label: "Знания", icon: "layers", roles: ALL_ROLES },
+  { id: "evals", label: "Качество", icon: "shield", roles: WORK_ROLES },
 ];
 
 const infrastructureItems: readonly NavigationItem[] = [
   { id: "nodes", label: "Узлы", icon: "nodes", roles: ADMIN_AUDIT_ROLES },
   { id: "models", label: "Модели", icon: "models", roles: ["admin"] },
-  { id: "fleet", label: "Fleet / HA", icon: "shield", roles: ADMIN_AUDIT_ROLES },
+  { id: "fleet", label: "Система и HA", icon: "shield", roles: ADMIN_AUDIT_ROLES },
 ];
 
 const integrationItems: readonly NavigationItem[] = [
-  { id: "tools", label: "MCP", icon: "plug", roles: WORK_ROLES },
-  { id: "a2a", label: "A2A", icon: "network", roles: WORK_ROLES },
+  { id: "tools", label: "Инструменты MCP", icon: "plug", roles: WORK_ROLES },
+  { id: "a2a", label: "Обмен A2A", icon: "network", roles: WORK_ROLES },
 ];
 
 const viewMeta: Record<ViewId, { label: string; parents: string[] }> = {
@@ -267,7 +267,7 @@ export function getNavigationGroups(roles: readonly AgatRole[]): NavigationGroup
     groups.push({
       id: "administration",
       label: "Администрирование",
-      icon: "shield",
+      icon: "settings",
       items: sections.flatMap((section) => section.items),
       sections,
     });

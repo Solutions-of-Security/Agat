@@ -377,18 +377,18 @@ test("opening the A2A form while its page loads works once and does not reopen i
   await page.route("**/assets/A2APage-*.js", async route => { await gate; await route.continue(); });
   try {
     await page.goto("/#a2a",{waitUntil:"domcontentloaded"});
-    await expect(page.getByText("Загружаем A2A adapter")).toBeVisible();
-    await page.getByRole("button",{name:"A2A endpoint",exact:true}).click();
+    await expect(page.getByText("Загружаем обмен A2A")).toBeVisible();
+    await page.getByRole("button",{name:"Настроить своего",exact:true}).click();
   } finally {
     release();
   }
-  const editor = page.getByRole("dialog",{name:"Новый A2A endpoint"});
+  const editor = page.getByRole("dialog",{name:"Приём задач для своего агента"});
   await expect(editor).toBeVisible();
   await editor.getByRole("button",{name:"Закрыть"}).click();
   await page.goto("/#a2a?outbound=invalid");
   await expect(page.getByRole("region",{name:"Сверка вызова"})).toContainText("нет корректного идентификатора");
   await page.getByRole("link",{name:"Все вызовы A2A"}).click();
-  await expect(page.getByRole("heading",{name:"A2A adapter"})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Обмен A2A"})).toBeVisible();
   await expect(editor).toHaveCount(0);
 });
 

@@ -1,4 +1,5 @@
 import { linkedInstanceId, processExecutionLink } from "../processExecutionLink";
+import type { ProcessSource } from "../processTemplates";
 import {
   useCallback,
   useEffect,
@@ -17,7 +18,6 @@ import {
   Controls,
   MarkerType,
   MiniMap,
-  Panel,
   ReactFlow,
   useNodesInitialized,
   useStore,
@@ -37,6 +37,7 @@ import type {
   KnowledgeCollection,
   ProcessBranch,
   ProcessDefinition,
+  McpOverview,
   ProcessGraph,
   ProcessGraphEdge,
   ProcessGraphNode,
@@ -49,7 +50,11 @@ import type {
 import { api, ApiError, hasDraftRevision } from "../lib/api";
 import { useActionDialog } from "./ActionDialog";
 import { processReadiness } from "../processReadiness";
-import { autoLayout, hasOverlappingSteps, insertionPosition, splitConnection } from "../processLayout";
+import { autoLayout, hasOverlappingSteps, insertionPosition, splitConnection, insertionPoints, planProcessSteps } from "../processLayout";
+import { matchesSearch, searchTerms } from "../searchText";
+import { ProcessRequirements } from "./ProcessRequirements";
+import { ProcessStepList } from "./ProcessStepList";
+import "./process-editor.css";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { Icon } from "./Icon";
 import { ProcessOutline } from "./ProcessOutline";
@@ -70,6 +75,8 @@ import { ProcessInstances } from "./ProcessInstances";
 import { missingReplayResult } from "../../../coordinator/src/replay-result";
 import { ProcessReleasePanel } from "./ProcessReleasePanel";
 import {
+  InsertionPointField,
+  type InsertionPointProps,
   ProcessNodePicker,
   processNodeTools,
 } from "./ProcessNodePicker";
@@ -90,6 +97,7 @@ interface PickerState {
   flowPosition: XYPosition;
   edgeId: string | null;
   outlineEdge?: ProcessGraphEdge;
+  choosePosition?: boolean;
 }
 
 interface GraphHistory {
@@ -128,6 +136,18 @@ const executionStatusLabels: Record<ProcessNodeExecutionDetails["status"], strin
   visited: "Пройдено",
 };
 
+function useEditorQuery(media: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(media).matches);
+  useEffect(() => {
+    const query = window.matchMedia(media);
+    const update = () => setMatches(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, [media]);
+  return matches;
+}
+
 function cloneGraph(graph: ProcessGraph): ProcessGraph {
   return structuredClone(graph);
 }
@@ -145,7 +165,7 @@ function ProcessViewportFit({ processId, mobile, manual }: {
   const initialized = useNodesInitialized();
   const width = useStore(state => state.width);
   const height = useStore(state => state.height);
-  const { fitView, viewportInitialized } = useReactFlow();
+  const { fitView, setViewport, viewportInitialized } = useReactFlow();
   const fitted = useRef("");
   useEffect(() => {
     const key = `${processId}:${mobile}:${width}:${height}`;
@@ -153,10 +173,16 @@ function ProcessViewportFit({ processId, mobile, manual }: {
     const frame = window.requestAnimationFrame(() => {
       fitted.current = key;
       if (manual.current) return;
-      void fitView(diagramFit(mobile));
+      if (mobile) {
+        // At phone widths a full-process fit can shrink a node to a few pixels.
+        const zoom = Math.min(1, Math.max(0.7, (width - 64) / 356));
+        void setViewport({ x: width / 2 - 188 * zoom, y: 0, zoom });
+      } else {
+        void fitView({ padding: 0.13, maxZoom: 1.1 });
+      }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [initialized, viewportInitialized, processId, mobile, width, height, manual, fitView]);
+  }, [initialized, viewportInitialized, processId, mobile, width, height, manual, fitView, setViewport]);
   return null;
 }
 
@@ -167,7 +193,7 @@ function graphSignature(graph: ProcessGraph): string {
 function nodeSubtitle(node: ProcessGraphNode, agentsById: Map<string, Agent>): string {
   if (node.type === "agent" || node.type === "data_classification") {
     const agent = agentsById.get(node.config.agentId ?? "");
-    return agent ? `${agent.runtime} · ${agent.model ?? agent.role}` : "Выберите агента";
+    return agent ? (agent.name === node.name ? agent.model ?? agent.role : [agent.name, agent.model].filter(Boolean).join(" · ")) : "Выберите агента";
   }
   if (node.type === "condition") {
     const condition = node.config.condition;
@@ -199,7 +225,7 @@ function mobileNodePositions(nodes: ProcessGraphNode[]): Map<string, XYPosition>
   let y = 24;
   return new Map(nodes.map((node) => {
     const position = { x: 96, y };
-    y += mobileNodeHeight(node.type) + 34;
+    y += mobileNodeHeight(node.type) + 60;
     return [node.id, position];
   }));
 }
@@ -210,7 +236,7 @@ function graphToFlowNodes(
   onSelect: (nodeId: string) => void,
   mobile: boolean,
 ): ProcessFlowNode[] {
-  const compactPositions = mobile ? mobileNodePositions(graph.nodes) : null;
+  const compactPositions = mobile ? mobileNodePositions(planProcessSteps(graph).ordered) : null;
   return graph.nodes.map((node) => ({
     id: node.id,
     type: node.type,
@@ -387,6 +413,8 @@ function transitionKey(source: unknown, target: unknown): string | null {
 
 interface ProcessCatalogPanelProps {
   panel: Exclude<LeftPanel, null>;
+  insertion: InsertionPointProps;
+  excluded: ProcessNodeType[];
   processes: ProcessDefinition[];
   selectedProcessId: string | null;
   processDescription: string;
@@ -399,6 +427,8 @@ interface ProcessCatalogPanelProps {
 
 function ProcessCatalogPanel({
   panel,
+  insertion,
+  excluded,
   processes,
   selectedProcessId,
   processDescription,
@@ -409,13 +439,13 @@ function ProcessCatalogPanel({
   onAddNode,
 }: ProcessCatalogPanelProps) {
   const [query, setQuery] = useState("");
-  const normalizedQuery = query.trim().toLocaleLowerCase("ru");
-  const tools = processNodeTools.filter((tool) => !normalizedQuery || [tool.label, tool.description, ...tool.keywords]
-    .some((value) => value.toLocaleLowerCase("ru").includes(normalizedQuery)));
-  const filteredProcesses = processes.filter((process) => [process.name, process.description].join(" ").toLocaleLowerCase("ru").includes(normalizedQuery));
+  const terms = searchTerms(query);
+  const tools = processNodeTools.filter((tool) => !excluded.includes(tool.type)
+    && matchesSearch([tool.label, tool.description, ...tool.keywords].join(" "), terms));
+  const filteredProcesses = processes.filter((process) => matchesSearch([process.name, process.description].join(" "), terms));
 
   return (
-    <aside className="process-side-panel">
+    <aside className="process-side-panel" role="region" aria-label={panel === "processes" ? "Библиотека процессов" : "Доступные шаги"}>
       <header>
         <div>
           <small>{panel === "processes" ? "Библиотека" : "Каталог"}</small>
@@ -461,10 +491,15 @@ function ProcessCatalogPanel({
         <>
           <label className="process-side-panel__search">
             <Icon name="search" size={15} />
-            <input value={query} placeholder="Поиск шагов" onChange={(event) => setQuery(event.target.value)} />
+            <input value={query} aria-label="Поиск шагов" placeholder="Поиск шагов" onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && terms.length && tools[0]) onAddNode(tools[0].type);
+              }} />
           </label>
-          <p className="process-side-panel__hint">Перетащите шаг на схему или нажмите, чтобы добавить.</p>
+          <InsertionPointField {...insertion} />
+          <p className="process-side-panel__hint">Клик вставит шаг в выбранное место. Перетаскивание добавит его без связей.</p>
           <div className="process-side-panel__tools">
+            {!tools.length && <p>Шаги не найдены. Измените запрос.</p>}
             {tools.map((tool) => (
               <button
                 draggable
@@ -496,6 +531,8 @@ interface ProcessesPageProps {
   linkStale: boolean;
   processes: ProcessDefinition[];
   instances: ProcessInstance[];
+  scheduleSupported: boolean;
+  mcp: McpOverview;
   agents: Agent[];
   credentials: CredentialSummary[];
   collections: KnowledgeCollection[];
@@ -504,7 +541,7 @@ interface ProcessesPageProps {
   canRun: boolean;
   busy: boolean;
   error: string | null;
-  onCreate: () => void;
+  onCreate: (source?: ProcessSource) => void;
   onClearError: () => void;
   onSave: (processId: string, payload: UpdateProcessRequest) => Promise<ProcessDefinition>;
   onPublish: (processId: string, expectedDraftRevision: string) => Promise<ProcessDefinition>;
@@ -525,6 +562,8 @@ export function ProcessesPage({
   linkStale,
   processes,
   instances,
+  scheduleSupported,
+  mcp,
   agents,
   credentials,
   collections,
@@ -549,15 +588,20 @@ export function ProcessesPage({
   const missingProcess = linkId !== undefined && !processes.some(process =>
     process.id === recovery.get("processId") && process.publishedVersion > 0);
   const mobile = useMobileLayout();
+  const preferList = useEditorQuery("(max-width: 1199px)");
+  const [presentation, setPresentation] = useState<"list" | "graph" | null>(null);
+  const listMode = presentation ? presentation === "list" : preferList;
   const pendingSaveRef = useRef<Promise<boolean> | null>(null);
   const pendingLeaveRef = useRef<Promise<boolean> | null>(null);
   const requestAction = useActionDialog();
   const agentSignature = agents.map((agent) => `${agent.id}:${agent.name}:${agent.model ?? ""}:${agent.updatedAt}`).join("|");
   const agentsById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agentSignature]);
+  const requestedId = recovery.get("processId");
+  const unavailable = Boolean(requestedId && !processes.some((process) => process.id === requestedId));
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(recovery.get("processId") ?? processes[0]?.id ?? null);
   const selectedProcess = useMemo(
-    () => missingProcess ? null : processes.find((process) => process.id === selectedProcessId) ?? null,
-    [missingProcess, processes, selectedProcessId],
+    () => missingProcess || unavailable ? null : processes.find((process) => process.id === selectedProcessId) ?? null,
+    [missingProcess, unavailable, processes, selectedProcessId],
   );
   const [nodes, setNodes] = useState<ProcessFlowNode[]>([]);
   const [edges, setEdges] = useState<ProcessFlowEdge[]>([]);
@@ -584,6 +628,7 @@ export function ProcessesPage({
   const [testResult, setTestResult] = useState<TestProcessNodeResult | null>(null);
   const [testBusy, setTestBusy] = useState(false);
   const [picker, setPicker] = useState<PickerState | null>(null);
+  const [paletteEdgeId, setPaletteEdgeId] = useState<string | null>(null);
   const [flowInstance, setFlowInstance] = useState<ReactFlowInstance<ProcessFlowNode, ProcessFlowEdge> | null>(null);
   const canvasRef = useRef<HTMLElement>(null);
   const outlineButton = useRef<HTMLButtonElement>(null);
@@ -682,9 +727,9 @@ export function ProcessesPage({
 
   useEffect(() => {
     // Opening an execution must never auto-arrange and save an unrelated draft.
-    if (missingProcess || (selectedProcessId && processes.some(process => process.id === selectedProcessId))) return;
+    if (missingProcess || unavailable || (selectedProcessId && processes.some(process => process.id === selectedProcessId))) return;
     setSelectedProcessId(processes[0]?.id ?? null);
-  }, [missingProcess, processes, selectedProcessId]);
+  }, [missingProcess, unavailable, processes, selectedProcessId]);
 
   const loadDraft = useCallback((process: ProcessDefinition, arrange = true) => {
     manualView.current = false;
@@ -696,7 +741,7 @@ export function ProcessesPage({
     const graph = arrangeDraft ? autoLayout(process.draftGraph) : process.draftGraph;
     setGraphState(graph);
     resetHistory(graph);
-    editorRef.current = { base: process, savedRevision: arrangeDraft ? -1 : 0, blocked: invalid, loading: false };
+    editorRef.current = { base: process, savedRevision: 0, blocked: invalid, loading: false };
     setBlocked(invalid ? "unsupported" : null);
     setReloading(false);
     setReloadError(null);
@@ -704,9 +749,10 @@ export function ProcessesPage({
     setProcessDescription(process.description);
     setRequiredToolsText((process.draftGraph.requiredTools ?? []).join(", "));
     setRequiredKnowledgeIds(process.draftGraph.requiredKnowledgeCollectionIds ?? []);
-    setDirty(arrangeDraft);
+    // A view-only relayout must not save a draft until the operator edits it.
+    setDirty(false);
     setLastSavedAt(process.updatedAt);
-    setEditorNotice(arrangeDraft ? "Шаги черновика расположены с учётом нового размера карточек." : null);
+    setEditorNotice(null);
     setSaveFailed(false);
     setChecksOpen(false);
     setPicker(null);
@@ -881,7 +927,7 @@ export function ProcessesPage({
     const graph = { ...editorRef.current?.base.draftGraph, ...graphFromFlow(nodesRef.current, edgesRef.current, mobile) };
     delete graph.requiredTools;
     if (requiredKnowledgeIds.length || graph.requiredKnowledgeCollectionIds !== undefined) graph.requiredKnowledgeCollectionIds = requiredKnowledgeIds;
-    const requiredTools = requiredToolsText.split(/[\s,]+/).filter(Boolean);
+    const requiredTools = [...new Set(requiredToolsText.split(/[\s,]+/).filter(Boolean))];
     return requiredTools.length ? { ...graph, requiredTools } : graph;
   }
 
@@ -894,8 +940,18 @@ export function ProcessesPage({
 
   function pickerAtCanvasCenter(edgeId: string | null = null): PickerState | null {
     const canvas = canvasRef.current;
-    if (!canvas || !flowInstance) return null;
+    if (!canvas) return null;
     const bounds = canvas.getBoundingClientRect();
+    if (listMode) {
+      const graph = currentGraph();
+      const lastX = Math.max(0, ...graph.nodes.map((node) => node.position.x));
+      return {
+        edgeId,
+        flowPosition: { x: lastX + 340, y: 144 },
+        screenPosition: { x: bounds.left + (bounds.width - 336) / 2, y: bounds.top + 48 },
+      };
+    }
+    if (!flowInstance) return null;
     const screenPosition = {
       x: Math.min(bounds.right - 340, bounds.left + Math.max(72, bounds.width * 0.46)),
       y: Math.min(bounds.bottom - 460, bounds.top + Math.max(68, bounds.height * 0.24)),
@@ -927,14 +983,19 @@ export function ProcessesPage({
     setPicker({ ...picker, outlineEdge: edge });
   }
 
-  function openNodePicker() {
-    const next = pickerAtCanvasCenter();
-    if (next) setPicker(next);
+  function openNodePicker(edgeId?: string) {
+    const next = pickerAtCanvasCenter(edgeId ?? insertionPoints(currentGraph(), selectedNodeId).suggested);
+    if (canDesign && next) setPicker({ ...next, choosePosition: !edgeId });
   }
 
-  async function chooseProcess(processId: string) {
-    if (processId === selectedProcessId) { setLeftPanel(null); return; }
-    if (!await mayLeave()) return;
+  function chooseProcess(processId: string) {
+    setLeftPanel(null);
+    window.location.hash = "#processes?processId=" + encodeURIComponent(processId);
+  }
+
+  async function loadProcess(processId: string) {
+    const route = window.location.hash;
+    if (!await mayLeave() || route !== window.location.hash) return;
     editorRef.current = null;
     onClearError();
     setSelectedProcessId(processId);
@@ -945,7 +1006,7 @@ export function ProcessesPage({
   // The create response can arrive before the next accepted overview.
   const createdId = processes.some(process => process.id === requestedProcessId) ? requestedProcessId : null;
   useEffect(() => {
-    if (createdId) void chooseProcess(createdId);
+    if (createdId) void loadProcess(createdId);
   }, [createdId]);
 
   const recoveryKey = recovery.toString();
@@ -955,19 +1016,34 @@ export function ProcessesPage({
     const id = recovery.get("processId");
     if (id && !processes.some((process) => process.id === id)) return;
     handledRecovery.current = recoveryKey;
-    if (id && id !== selectedProcessId) void chooseProcess(id);
+    if (id && id !== selectedProcessId) void loadProcess(id);
   }, [recoveryKey, processes]);
   useEffect(() => {
     if (recovery.get("processId") !== selectedProcessId) return;
     const tab = recovery.get("tab") as WorkspaceTab;
     if (workspaceTabs.some((item) => item.id === tab)) setWorkspaceTab(tab);
     const nodeId = recovery.get("nodeId");
-    if (nodeId) selectNode(nodeId);
-  }, [recoveryKey, selectedProcess?.id, selectNode]);
+    if (nodeId && selectedProcess) {
+      if (nodesRef.current.some((node) => node.id === nodeId)) {
+        setWorkspaceTab("schema");
+        selectNode(nodeId);
+      } else {
+        clearNodeSelection();
+        setEditorNotice("Шаг из ссылки не найден. Открыта текущая схема процесса.");
+      }
+    }
+  }, [recoveryKey, selectedProcess?.id, selectNode, clearNodeSelection]);
 
   function insertNode(type: ProcessNodeType, state: PickerState) {
+    if (!canDesign) return;
     setEditorNotice(null);
     const graph = currentGraph();
+    if (state.edgeId && !graph.edges.some((edge) => edge.id === state.edgeId)) {
+      setPicker(null);
+      setLeftPanel(null);
+      setEditorNotice("Схема изменилась. Выберите место вставки ещё раз.");
+      return;
+    }
     if (type === "start" && graph.nodes.some((node) => node.type === "start")) {
       setEditorNotice("В процессе может быть только один старт");
       return;
@@ -992,16 +1068,18 @@ export function ProcessesPage({
       node.position = position;
       nextEdges = splitConnection(nextEdges, replaced, node, crypto.randomUUID());
     }
-    const next = { nodes: [...graph.nodes, node], edges: nextEdges };
-    commitGraph(next, node.id);
+    const next = { ...graph, nodes: [...graph.nodes, node], edges: nextEdges };
+    const needsSpace = !state.outlineEdge && state.edgeId && (listMode || state.choosePosition || hasOverlappingSteps(next));
+    commitGraph(needsSpace ? autoLayout(next) : next, node.id);
+    if (needsSpace && !listMode) window.requestAnimationFrame(() => void flowInstance?.fitView({ padding: 0.18, maxZoom: 1.1 }));
     if (fromOutline.current) focusInspector();
     setLeftPanel(null);
     setPicker(null);
   }
 
   function addNodeAtCenter(type: ProcessNodeType) {
-    const state = pickerAtCanvasCenter();
-    if (state) insertNode(type, state);
+    const state = pickerAtCanvasCenter(paletteEdgeId);
+    if (state) insertNode(type, { ...state, choosePosition: true });
   }
 
   function changeSelectedNode(next: ProcessGraphNode) {
@@ -1312,7 +1390,16 @@ export function ProcessesPage({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!canDesign || picker || workspaceTab !== "schema" || document.querySelector("dialog[open]")) return;
+      if (unavailable || workspaceTab !== "schema" || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      if (event.key === "Escape") {
+        if (picker) return;
+        if (checksOpen) setChecksOpen(false);
+        else if (leftPanel) setLeftPanel(null);
+        else if (executionsOpen) setExecutionsOpen(false);
+        else clearNodeSelection();
+        return;
+      }
+      if (!canDesign || picker) return;
       const modifier = event.metaKey || event.ctrlKey;
       const key = event.key.toLocaleLowerCase("en");
       if (modifier && key === "s") {
@@ -1361,15 +1448,55 @@ export function ProcessesPage({
     );
   }
 
+  if (unavailable) {
+    return (
+      <main className="main-column process-start" id="processes">
+        <div className="page-title page-title--section">
+          <div role="alert">
+            <h1>Процесс недоступен</h1>
+            <p>В этом проекте нет процесса из ссылки. Проверьте выбранный проект.</p>
+          </div>
+          <button type="button" className="button button--primary" onClick={() => {
+            if (processes.length) setLeftPanel("processes");
+            window.location.hash = "#processes";
+          }}>
+            <Icon name="back" size={17} />К процессам
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   if (processes.length === 0) {
     return (
-      <main className="process-empty-page">
-        <div>
-          <Icon name="workflow" size={38} />
-          <h1>Процессы</h1>
-          <p>Создавайте цепочки агентов, условия и безопасные циклы на визуальном полотне.</p>
-          <button className="button button--primary" type="button" disabled={!canDesign} onClick={onCreate}><Icon name="plus" />Новый процесс</button>
+      <main className="main-column process-start" id="processes">
+        <div className="page-title page-title--section">
+          <div>
+            <h1>Процессы</h1>
+            <p>Свяжите агентов, проверки и согласования в повторяемую задачу.</p>
+          </div>
+          <button className="button button--primary page-title__action" type="button" disabled={!canDesign} onClick={() => onCreate()}>
+            <Icon name="plus" size={18} />Новый процесс
+          </button>
         </div>
+        <section className="process-start__list" aria-label="Варианты создания процесса">
+          <h2>С чего начать</h2>
+          <button type="button" disabled={!canDesign} onClick={() => onCreate("catalog")}>
+            <Icon name="layers" size={24} />
+            <span><strong>Выбрать из каталога</strong><small>Найдите готовую схему по задаче и назначьте агентов.</small></span>
+            <Icon name="chevron" size={18} />
+          </button>
+          <button type="button" disabled={!canDesign} onClick={() => onCreate("basic")}>
+            <Icon name="workflow" size={24} />
+            <span><strong>Начать с базовой схемы</strong><small>Откройте в редакторе связанные этапы, условие и цикл.</small></span>
+            <Icon name="chevron" size={18} />
+          </button>
+          <button type="button" disabled={!canDesign} onClick={() => onCreate("pack")}>
+            <Icon name="document" size={24} />
+            <span><strong>Подготовить внутренний отчёт</strong><small>Посмотрите пример с готовыми ролями, документами и проверкой результата.</small></span>
+            <Icon name="chevron" size={18} />
+          </button>
+        </section>
       </main>
     );
   }
@@ -1381,7 +1508,17 @@ export function ProcessesPage({
   const publishLabel = selectedProcess?.publishedVersion ? "Новая версия" : "Опубликовать";
   const canPreviewInput = !stale && selectedProcess?.publishedVersion === 0 && !dirty
     && Boolean(selectedProcess.draftGraph.nodes.find((node) => node.type === "start")?.config.inputTemplate);
-  const issues = processReadiness(currentGraph(), agents);
+  const graph = currentGraph();
+  const issues = processReadiness(graph, agents);
+  const insertionEdge = picker?.edgeId ? graph.edges.find((edge) => edge.id === picker.edgeId) : null;
+  const positions = picker?.choosePosition || leftPanel === "nodes" ? insertionPoints(graph, selectedNodeId).choices : [];
+  function excludedSteps(connected: boolean) {
+    const types: ProcessNodeType[] = [];
+    if (connected || graph.nodes.some((node) => node.type === "start")) types.push("start");
+    if (connected) types.push("end");
+    if (!agents.length) types.push("agent");
+    return types;
+  }
   const savedLabel = !canDesign ? "Только чтение" : stale && !busy ? (dirty ? "Не сохранено" : "Открыта копия") : dirty
     ? saveFailed ? "Не сохранено" : busy ? "Сохраняем…" : "Есть изменения"
     : lastSavedAt
@@ -1390,13 +1527,15 @@ export function ProcessesPage({
 
   return (
     <main data-read-only={!canDesign || undefined} className={`process-page${selectedNodeId ? " has-selected-node" : ""}${executionsOpen ? " has-open-executions" : ""}`}>
+      <h1 className="sr-only">Редактор процессов</h1>
       <header className="process-commandbar">
         <div className="process-commandbar__identity">
           <button
             className="process-commandbar__library"
             type="button"
             aria-label="Открыть библиотеку процессов"
-            onClick={() => { setWorkspaceTab("schema"); setLeftPanel((current) => current === "processes" ? null : "processes"); }}
+            aria-expanded={leftPanel === "processes"}
+            onClick={() => { setWorkspaceTab("schema"); clearNodeSelection(); setLeftPanel((current) => current === "processes" ? null : "processes"); }}
           >
             <Icon name="workflow" size={18} /><span>Процессы</span><Icon name="down" size={14} />
           </button>
@@ -1404,7 +1543,7 @@ export function ProcessesPage({
             className="process-mobile-select"
             aria-label="Выбранный процесс"
             value={selectedProcessId ?? ""}
-            onChange={(event) => void chooseProcess(event.target.value)}
+            onChange={(event) => chooseProcess(event.target.value)}
           >
             {processes.map((process) => <option value={process.id} key={process.id}>{process.name}</option>)}
           </select>
@@ -1414,6 +1553,7 @@ export function ProcessesPage({
             value={processName}
             maxLength={100}
             aria-label="Название процесса"
+            title={processName}
             onChange={(event) => { setProcessName(event.target.value); markDirty(); }}
           />
           <span className={`process-draft-state${dirty ? " is-dirty" : ""}`}>{savedLabel}</span>
@@ -1480,25 +1620,36 @@ export function ProcessesPage({
       {checksOpen ? <ProcessChecks issues={issues} onClose={() => setChecksOpen(false)} onSelect={(id) => { selectNode(id); setChecksOpen(false); }} /> : null}
       <div className="process-editor-layout">
         <section ref={canvasRef} className="process-canvas" aria-label="Визуальный редактор процесса">
-          <div className="process-flow-viewport">
-            <div role="group" className="process-canvas-rail" aria-label="Инструменты схемы">
+          <div className="process-flow-viewport" inert={mobile && Boolean(selectedNodeId || leftPanel || executionsOpen)}>
+            <div className="process-editor-bar">
+              <div role="group" aria-label="Вид схемы">
+                <button type="button" aria-pressed={listMode} onClick={() => { setPresentation("list"); setLeftPanel(null); }}>
+                  <Icon name="list" size={16} />Список
+                </button>
+                <button type="button" aria-pressed={!listMode} onClick={() => { setPresentation("graph"); setLeftPanel(null); }}>
+                  <Icon name="workflow" size={16} />Граф
+                </button>
+              </div>
               <button type="button" ref={outlineButton} onClick={openOutline} title="Шаги и связи" aria-label="Шаги и связи" aria-haspopup="dialog">
-                <Icon name="list" size={18} /><span>{mobile ? "Шаги" : "Шаги и связи"}</span>
+                <Icon name="list" size={18} />{!mobile && <span>Шаги и связи</span>}
               </button>
               {canDesign && <>
-                <button
-                  className={leftPanel === "nodes" ? "is-active" : ""}
-                  type="button"
-                  title="Добавить шаг" aria-label="Добавить шаг"
-                  onClick={() => setLeftPanel((current) => current === "nodes" ? null : "nodes")}
-                ><Icon name="plus" size={19} /><span>{mobile ? "Добавить" : "Добавить шаг"}</span></button>
-                <span />
-                <button type="button" disabled={!canUndo} title="Отменить (⌘Z)" aria-label="Отменить изменение" onClick={undo}><Icon name="undo" size={16} /></button>
-                <button type="button" disabled={!canRedo} title="Повторить (⇧⌘Z)" aria-label="Повторить изменение" onClick={redo}><Icon name="redo" size={16} /></button>
-                <button type="button" title="Автоматически расположить" onClick={applyAutomaticLayout}><Icon name="layout" size={18} /></button>
+              <button type="button" className="process-editor-bar__add" aria-label="Добавить шаг" onClick={() => {
+                if (listMode || mobile) openNodePicker();
+                else {
+                  setPaletteEdgeId(insertionPoints(graph, selectedNodeId).suggested);
+                  setLeftPanel((panel) => panel === "nodes" ? null : "nodes");
+                }
+              }}><Icon name="plus" size={17} /><span>Добавить шаг</span></button>
+              <button type="button" disabled={!canUndo} title="Отменить изменение" aria-label="Отменить изменение" onClick={undo}><Icon name="undo" size={17} /></button>
+              <button type="button" disabled={!canRedo} title="Повторить изменение" aria-label="Повторить изменение" onClick={redo}><Icon name="redo" size={17} /></button>
+              {!listMode && !mobile && <button type="button" title="Автоматически расположить" aria-label="Автоматически расположить" onClick={applyAutomaticLayout}><Icon name="layout" size={18} /></button>}
               </>}
             </div>
-          <ReactFlow<ProcessFlowNode, ProcessFlowEdge>
+          {listMode ? (
+            <ProcessStepList key={selectedProcessId} graph={graph} nodes={nodes} selectedId={selectedNodeId}
+              onSelect={selectNode} onInsert={canDesign ? openNodePicker : undefined} />
+          ) : <ReactFlow<ProcessFlowNode, ProcessFlowEdge>
             nodes={nodes}
             edges={edges}
             nodeTypes={processNodeTypes}
@@ -1611,8 +1762,8 @@ export function ProcessesPage({
               "controls.zoomOut.ariaLabel": "Уменьшить схему",
               "controls.fitView.ariaLabel": "Показать схему целиком",
             }}
-            fitView
-            fitViewOptions={diagramFit(mobile)}
+            fitView={!mobile}
+            fitViewOptions={{ padding: 0.13, maxZoom: 1.1 }}
             minZoom={0.16}
             maxZoom={2}
             nodesDraggable={canDesign && !mobile}
@@ -1634,20 +1785,20 @@ export function ProcessesPage({
               onZoomOut={() => { manualView.current = true; }}
               onFitView={() => { manualView.current = false; }} />
             {mobile ? null : <MiniMap pannable zoomable maskColor="rgb(245 247 248 / 72%)" />}
-            {canDesign && <Panel position="bottom-center" className="process-canvas-hint">
-              <span>Соединяйте выход шага со входом следующего · </span><button type="button" onClick={openNodePicker}>Добавить шаг <kbd>⇧ A</kbd></button>
-            </Panel>}
-          </ReactFlow>
+          </ReactFlow>}
           </div>
 
           {leftPanel ? (
             <ProcessCatalogPanel
+              key={leftPanel}
               panel={leftPanel}
+              insertion={{ value: paletteEdgeId, onChange: setPaletteEdgeId, choices: positions }}
+              excluded={excludedSteps(Boolean(paletteEdgeId))}
               processes={processes}
               selectedProcessId={selectedProcessId}
               processDescription={processDescription}
               onClose={() => setLeftPanel(null)}
-              onCreate={canDesign ? onCreate : undefined}
+              onCreate={canDesign ? () => onCreate() : undefined}
               onChooseProcess={chooseProcess}
               onDescriptionChange={(value) => { setProcessDescription(value); markDirty(); }}
               onAddNode={addNodeAtCenter}
@@ -1669,12 +1820,17 @@ export function ProcessesPage({
             credentials={credentials}
             processes={processes}
             currentProcessId={selectedProcess?.id ?? null}
-            processNodes={currentGraph().nodes}
-            processEdges={currentGraph().edges}
-            onConnectBranch={(nodeId, branch, targetId) => {
-              const graph = currentGraph();
-              const retained = graph.edges.filter((edge) => !(edge.source === nodeId && edge.branch === branch));
-              commitGraph({ ...graph, edges: targetId ? [...retained, { id: crypto.randomUUID(), source: nodeId, target: targetId, branch }] : retained }, nodeId);
+            processNodes={graph.nodes}
+            processEdges={graph.edges}
+            onConnectBranch={(nodeId, branch, targetId, connected) => {
+              const draft = currentGraph();
+              const retained = draft.edges.filter((edge) => edge.source !== nodeId || (
+                connected === undefined ? edge.branch !== branch : edge.target !== targetId
+              ));
+              const nextEdges = targetId && connected !== false
+                ? [...retained, { id: crypto.randomUUID(), source: nodeId, target: targetId, branch }]
+                : retained;
+              commitGraph({ ...draft, edges: nextEdges }, nodeId);
             }}
             execution={selectedNodeExecution}
             executionLoading={executionLoading}
@@ -1750,18 +1906,22 @@ export function ProcessesPage({
         </section>
       </TabPanel>
       <TabPanel active={workspaceTab === "triggers"} idPrefix="process-workspace" tabId="triggers">
-        <ProcessReleasePanel key={selectedProcess?.id} canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
+        <ProcessReleasePanel key={selectedProcess?.id} scheduleSupported={scheduleSupported} canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
       </TabPanel>
       <TabPanel active={workspaceTab === "readiness"} idPrefix="process-workspace" tabId="readiness">
-        {selectedProcess && workspaceTab === "readiness" ? <>
-          <label className="field process-required-tools"><span>Обязательные MCP-инструменты сценария</span><input readOnly={!canDesign} value={requiredToolsText} onChange={(event) => { setRequiredToolsText(event.target.value); markDirty(); }} placeholder="namespace__tool, namespace__other" />
-            <small>Укажите public names через запятую. Требования сохраняются в черновике и закрепляются при публикации.</small></label>
-          <ProcessScenarioReadiness key={selectedProcess.id} process={{ ...selectedProcess, hasUnpublishedChanges: selectedProcess.hasUnpublishedChanges || dirty }} collections={collections} roles={roles} />
-          <label className="field"><span>Обязательные коллекции процесса</span><select id="process-required-knowledge" disabled={!canDesign} multiple value={requiredKnowledgeIds} onChange={(event) => { setRequiredKnowledgeIds(Array.from(event.target.selectedOptions, (option) => option.value)); markDirty(); }}>
-            {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
-            {requiredKnowledgeIds.filter((id) => !collections.some((collection) => collection.id === id)).map((id) => <option key={id} value={id}>Недоступная коллекция: {id}</option>)}
-          </select><small>Для замены удалённого источника создайте коллекцию в разделе «Знания», выберите её здесь вместо недоступной, сохраните и опубликуйте новую версию. Запускайте её из редактора процесса.</small></label>
-        </> : null}
+        {selectedProcess && workspaceTab === "readiness" && (
+          <div className="process-preparation">
+            <fieldset className="process-access" disabled={!canDesign}>
+              <ProcessRequirements mcp={mcp} collections={collections} toolNames={requiredToolsText}
+              collectionIds={requiredKnowledgeIds}
+              onTools={(value) => { setRequiredToolsText(value); markDirty(); }}
+              onCollections={(ids) => { setRequiredKnowledgeIds(ids); markDirty(); }} />
+            </fieldset>
+            <ProcessScenarioReadiness scheduleSupported={scheduleSupported} key={selectedProcess.id}
+              process={{ ...selectedProcess, hasUnpublishedChanges: selectedProcess.hasUnpublishedChanges || dirty }}
+              collections={collections} roles={roles} />
+          </div>
+        )}
       </TabPanel>
       <TabPanel active={workspaceTab === "versions"} idPrefix="process-workspace" tabId="versions">
         <ProcessReleasePanel canDesign={canDesign} canRun={canRun} embedded initialTab="versions" open={workspaceTab === "versions"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
@@ -1777,13 +1937,19 @@ export function ProcessesPage({
             selectNode(id);
             focusInspector();
           }}
-          onInsert={canDesign && flowInstance ? insertFromOutline : undefined}
+          onInsert={canDesign && (listMode || flowInstance) ? insertFromOutline : undefined}
         />
       )}
       <ProcessNodePicker
         open={picker !== null}
         position={picker?.screenPosition ?? null}
-        excludedTypes={picker?.edgeId ? ["start", "end"] : []}
+        excludedTypes={excludedSteps(Boolean(insertionEdge))}
+        insertion={picker?.choosePosition ? {
+          choices: positions,
+          value: picker.edgeId,
+          onChange: (edgeId) => setPicker({ ...picker, edgeId }),
+        } : undefined}
+        insertAfter={insertionEdge ? graph.nodes.find((node) => node.id === insertionEdge.source)?.name : undefined}
         onClose={() => {
           setPicker(null);
           if (fromOutline.current) {

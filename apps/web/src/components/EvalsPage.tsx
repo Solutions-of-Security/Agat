@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import { useRecoveryTarget } from "../hooks/useRecoveryTarget";
+import { canActivateResult, passingVersions, qualityDraft } from "../qualityFlow";
+import { emptyDataset, emptyExample, EvalDatasetForm, type DatasetDraft } from "./EvalDatasetForm";
+import { ExperimentForm } from "./ExperimentForm";
 import { api, ApiError } from "../lib/api";
 import type {
   Agent,
+  AgatEvent,
   ModelConnection,
   AgatRole,
   CreateEvalExperimentRequest,
@@ -17,13 +22,13 @@ import type {
 } from "../types";
 import { EvalModelNotice, EvalModelScore } from "./EvalModelStatus";
 import { EvalModelField } from "./EvalModelField";
-import { candidateChoice, evalModelChoice, initialEvalModel, localEvalModels, modelAfterPromptChange } from "../lib/evalModels";
+import { candidateChoice, evalModelChoice, initialEvalModel, localEvalModels } from "../lib/evalModels";
 import { missingJudgeResult, withLatestEval } from "../lib/evalSnapshot";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
-import { PackReleasePanel } from "./PackReleasePanel";
 import { ModalLayer } from "./ModalLayer";
+import { PackReleasePanel } from "./PackReleasePanel";
 import { ReportDatasetOrigin } from "./ReportDatasetOrigin";
 
 type EvalTab = "experiments" | "datasets" | "prompts";
@@ -34,46 +39,14 @@ interface EvalsPageProps {
   models: string[];
   connections?: ModelConnection[];
   runAccess: boolean;
+  canDesign: boolean;
   collections: KnowledgeCollection[];
   roles: AgatRole[];
   onChanged: () => Promise<void>;
+  events: AgatEvent[];
 }
 
-interface DatasetExampleDraft {
-  name: string;
-  input: string;
-  referenceOutput: string;
-  requiredTerms: string;
-  forbiddenTerms: string;
-  knowledgeCollectionIds: string[];
-}
-
-interface DatasetDraft {
-  datasetId: string | null;
-  name: string;
-  description: string;
-  changeNote: string;
-  rubric: EvalRubricCriterion[];
-  examples: DatasetExampleDraft[];
-}
-
-const emptyExample = (): DatasetExampleDraft => ({
-  name: "",
-  input: "",
-  referenceOutput: "",
-  requiredTerms: "",
-  forbiddenTerms: "",
-  knowledgeCollectionIds: [],
-});
-
-const emptyDataset = (): DatasetDraft => ({
-  datasetId: null,
-  name: "",
-  description: "",
-  changeNote: "",
-  rubric: [],
-  examples: [emptyExample()],
-});
+const qualitySource = { deterministic: "По фразам", model_judge: "Модель", human: "Вручную" };
 
 const statusCopy: Record<string, string> = {
   queued: "В очереди",
@@ -85,7 +58,7 @@ const statusCopy: Record<string, string> = {
   pending: "Ожидает",
 };
 
-const gateCopy = { pass: "PASS", fail: "FAIL", pending: "PENDING" } as const;
+const gateCopy = { pass: "Пройдено", fail: "Не пройдено", pending: "Ожидание" } as const;
 
 function formatDate(value: string | null): string {
   if (!value) return "—";
@@ -98,26 +71,54 @@ function formatDate(value: string | null): string {
 }
 
 function splitTerms(value: string): string[] {
-  return value.split(/[,\n]/u).map((term) => term.trim()).filter(Boolean);
+  return value
+    .split(/[,\n]/u)
+    .map((term) => term.trim())
+    .filter(Boolean);
 }
 
 function can(roles: AgatRole[], allowed: AgatRole[]): boolean {
   return roles.some((role) => allowed.includes(role));
 }
 
-function Modal({ title, subtitle, onClose, children }: {
+function Modal({
+  title,
+  subtitle,
+  onClose,
+  children,
+  error,
+  busy,
+}: {
+  error: string | null;
+  busy: boolean;
   title: string;
   subtitle: string;
   onClose: () => void;
   children: ReactNode;
 }) {
   return (
-    <ModalLayer className="eval-modal" label={title} onClose={onClose}>
+    <ModalLayer
+      className="eval-modal"
+      label={title}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
       <div className="eval-modal__surface">
         <header>
-          <div><h2>{title}</h2><p>{subtitle}</p></div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть"><Icon name="close" /></button>
+          <div>
+            <h2>{title}</h2>
+            <p>{subtitle}</p>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label="Закрыть">
+            <Icon name="close" />
+          </button>
         </header>
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
         {children}
       </div>
     </ModalLayer>
@@ -125,11 +126,19 @@ function Modal({ title, subtitle, onClose, children }: {
 }
 
 function Gate({ name, value }: { name: string; value: "pass" | "fail" | "pending" }) {
-  return <span className={`eval-gate eval-gate--${value}`}><small>{name}</small>{gateCopy[value]}</span>;
+  return (
+    <span className={`eval-gate eval-gate--${value}`}>
+      <small>{name}</small>
+      {gateCopy[value]}
+    </span>
+  );
 }
 
-export function EvalsPage({ projectId, agents, models, connections, collections, roles, runAccess, onChanged }: EvalsPageProps) {
+export function EvalsPage({ projectId, events, agents, models, connections, collections, roles, canDesign, runAccess, onChanged }: EvalsPageProps) {
   const requestAction = useActionDialog();
+  const linkedAgent = useRecoveryTarget().get("agentId");
+  const handledAgent = useRef<string | null>(null);
+  const [candidate, setCandidate] = useState<{ prompt: PromptRegistryEntry; version: number } | null>(null);
   const requestedDataset = new URLSearchParams(window.location.hash.split("?")[1]).get("datasetId");
   const datasetTarget = requestedDataset && /^[a-zA-Z0-9_-]{1,100}$/.test(requestedDataset) ? requestedDataset : null;
   const requestedVersion = new URLSearchParams(window.location.hash.split("?")[1]).get("datasetVersion");
@@ -152,28 +161,41 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
   const [reviewItem, setReviewItem] = useState<(GoldenEvalItem & {rubric: EvalRubricCriterion[]}) | null>(null);
   const [reviewScores, setReviewScores] = useState<Record<string, number>>({});
   const [reviewRationale, setReviewRationale] = useState("");
-  const [modelEdited, setModelEdited] = useState(false);
   const [judgeModel, setJudgeModel] = useState("");
   const localModels = localEvalModels(connections);
   const judgeChoice = evalModelChoice(judgeModel, localModels);
-  const candidate = experimentEditor && candidateChoice(experimentEditor, localModels, agents, snapshot?.datasets ?? []);
+  const modelChoice = experimentEditor && candidateChoice(experimentEditor, localModels, agents, snapshot?.datasets ?? []);
 
-  const canDesign = can(roles, ["admin", "designer"]);
   const canRun = runAccess && can(roles, ["admin", "designer", "operator"]);
   const canReview = can(roles, ["admin", "designer", "operator", "auditor"]);
-  const experimentPrerequisite = !canRun
-    ? "В этом сеансе нет права на запуск экспериментов."
-    : loading
-      ? "Загружаем доступные datasets и prompts."
-      : !snapshot?.datasets.length
-        ? "Сначала создайте golden dataset."
-        : !snapshot.prompts.length
-          ? "Сначала зафиксируйте prompt в registry."
-          : null;
+  const needsDataset = !snapshot?.datasets.length;
+  const needsPrompt = !snapshot?.prompts.length;
+  const editOpen = Boolean(promptEditor || datasetEditor || experimentEditor || reviewItem);
   const evalTabs: readonly TabDefinition<EvalTab>[] = [
-    { id: "experiments", label: <>Experiments <span>{snapshot?.counts.experiments ?? 0}</span></> },
-    { id: "datasets", label: <>Datasets <span>{snapshot?.counts.datasets ?? 0}</span></> },
-    { id: "prompts", label: <>Prompt registry <span>{snapshot?.counts.prompts ?? 0}</span></> },
+    {
+      id: "experiments",
+      label: (
+        <>
+          Проверки <span>{snapshot?.counts.experiments ?? 0}</span>
+        </>
+      ),
+    },
+    {
+      id: "datasets",
+      label: (
+        <>
+          Наборы <span>{snapshot?.counts.datasets ?? 0}</span>
+        </>
+      ),
+    },
+    {
+      id: "prompts",
+      label: (
+        <>
+          Инструкции <span>{snapshot?.counts.prompts ?? 0}</span>
+        </>
+      ),
+    },
   ];
 
   const currentLoad = useRef<AbortController | null>(null);
@@ -207,13 +229,14 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
       if (controller.signal.aborted) return;
       if (requestError instanceof ApiError && [401, 403].includes(requestError.status)) {
         setReviewItem(null);
+        setCandidate(null);
         setExperimentEditor(null);
         setPromptEditor(null);
         setDatasetEditor(null);
       }
       setSnapshot(null);
       setDetail(null);
-      setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить golden eval");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить проверки");
     } finally {
       if (currentLoad.current === controller) {
         setSelecting(false);
@@ -233,26 +256,54 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
     return () => currentLoad.current?.abort();
   }, [projectId, load]);
 
+  const finishedItem = useMemo(() => {
+    const pending = new Set(detail?.items.filter((item) =>
+      item.runStatus === "queued" || item.runStatus === "running",
+    ).map((item) => item.runId));
+    return events.find((event) => event.runId && pending.has(event.runId) &&
+      ["run.completed", "run.failed", "run.cancelled"].includes(event.type))?.id;
+  }, [detail, events]);
+
+  useEffect(() => {
+    if (finishedItem && !busy && !editOpen && !currentLoad.current) void load();
+  }, [finishedItem, busy, editOpen, load]);
+
   useEffect(() => {
     const active = snapshot?.experiments.some((experiment) =>
       ["queued", "running", "scoring"].includes(experiment.status),
     );
-    if (!active) return;
+    if (!active || busy) return;
     const timer = window.setInterval(() => {
       if (!currentLoad.current) void load();
     }, 4_000);
     return () => window.clearInterval(timer);
-  }, [load, snapshot?.experiments]);
+  }, [load, snapshot?.experiments, busy]);
 
-  async function mutate(action: () => Promise<unknown>, close?: () => void) {
+  const linkedPrompt = linkedAgent ? snapshot?.prompts.find((item) => item.agentId === linkedAgent) : null;
+  useEffect(() => {
+    if (!linkedAgent) {
+      handledAgent.current = null;
+      return;
+    }
+    if (!linkedPrompt || handledAgent.current === linkedAgent) return;
+    handledAgent.current = linkedAgent;
+    setSelectedPromptId(linkedPrompt.id);
+    setTab("prompts");
+  }, [linkedAgent, linkedPrompt]);
+
+  async function mutate<T>(action: () => Promise<T>, close?: (saved: T) => void, openCreated = false) {
+    if (busy) return;
+    currentLoad.current?.abort();
     setBusy(true);
     setError(null);
     try {
-      await action();
-      close?.();
-      await Promise.all([load(), onChanged()]);
+      const saved = await action();
+      close?.(saved);
+      const nextId =
+        openCreated && saved && typeof saved === "object" && "id" in saved ? String(saved.id) : selectedExperimentId;
+      await Promise.all([load(nextId), onChanged()]);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Операция eval завершилась ошибкой");
+      setError(requestError instanceof Error ? requestError.message : "Изменения не сохранены");
     } finally {
       setBusy(false);
     }
@@ -274,33 +325,59 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
       datasetVersionRef.current.scrollIntoView({ block: "start" }); datasetVersionRef.current.focus({ preventScroll: true });
     }
   }, [loading, tab, selectedDataset?.id, datasetTarget, datasetVersionTarget]);
+  const detailPrompt = snapshot?.prompts.find((prompt) => prompt.id === detail?.promptId);
   const detailDataset = snapshot?.datasets.find((dataset) => dataset.id === detail?.datasetId) ?? null;
-  const detailDatasetVersion = detailDataset?.versions.find((version) => version.version === detail?.datasetVersion) ?? null;
+  const detailDatasetVersion =
+    detailDataset?.versions.find((version) => version.version === detail?.datasetVersion) ?? null;
+
+  function editCheck(draft: CreateEvalExperimentRequest) {
+    setExperimentEditor({ ...draft, model: initialEvalModel(draft.model, localModels) });
+  }
 
   function openPromptVersion(prompt: PromptRegistryEntry) {
     const source = prompt.versions.find((version) => version.version === prompt.activeVersion) ?? prompt.versions[0];
+    setError(null);
     setPromptEditor({ promptId: prompt.id, content: source?.content ?? "", note: "", name: prompt.name });
   }
 
   function savePrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!promptEditor) return;
+    const verify = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "verify";
     if (promptEditor.promptId) {
-      void mutate(() => api.createPromptVersion(promptEditor.promptId!, {
-        content: promptEditor.content,
-        changeNote: promptEditor.note,
-      }), () => setPromptEditor(null));
+      void mutate(
+        () =>
+          api.createPromptVersion(promptEditor.promptId!, {
+            content: promptEditor.content,
+            changeNote: promptEditor.note,
+          }),
+        (saved) => {
+          setPromptEditor(null);
+          setSelectedPromptId(saved.id);
+          const version = Math.max(...saved.versions.map((v) => v.version));
+          if (verify) prepareCheck(saved, version);
+        },
+      );
     } else {
-      void mutate(() => api.createPrompt({
-        name: promptEditor.name,
-        description: promptEditor.note,
-        content: promptEditor.content,
-      }), () => setPromptEditor(null));
+      void mutate(
+        () =>
+          api.createPrompt({
+            name: promptEditor.name,
+            description: promptEditor.note,
+            content: promptEditor.content,
+          }),
+        (saved) => {
+          setSelectedPromptId(saved.id);
+          setPromptEditor(null);
+          setTab("prompts");
+        },
+      );
     }
   }
 
   function openDatasetVersion(dataset: GoldenDataset) {
-    const version = dataset.versions.find((candidate) => candidate.version === dataset.currentVersion) ?? dataset.versions[0];
+    const version =
+      dataset.versions.find((candidate) => candidate.version === dataset.currentVersion) ?? dataset.versions[0];
     setDatasetEditor({
       datasetId: dataset.id,
       name: dataset.name,
@@ -336,46 +413,70 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
       })),
     };
     void mutate(
-      () => datasetEditor.datasetId
-        ? api.createEvalDatasetVersion(datasetEditor.datasetId, payload)
-        : api.createEvalDataset(payload),
-      () => setDatasetEditor(null),
+      () =>
+        datasetEditor.datasetId
+          ? api.createEvalDatasetVersion(datasetEditor.datasetId, payload)
+          : api.createEvalDataset(payload),
+      (saved) => {
+        setSelectedDatasetId(saved.id);
+        setDatasetEditor(null);
+        if (candidate) {
+          editCheck(qualityDraft(saved, candidate.prompt, candidate.version, agents[0]?.id ?? ""));
+          setCandidate(null);
+        } else setTab("datasets");
+      },
     );
   }
 
-  function openExperiment() {
-    setError(null);
-    setModelEdited(false);
-    const dataset = snapshot?.datasets[0];
-    const prompt = snapshot?.prompts[0];
-    const agentId = prompt?.agentId ?? agents[0]?.id ?? "";
-    setExperimentEditor({
-      name: "",
-      datasetId: dataset?.id ?? "",
-      datasetVersion: dataset?.currentVersion ?? 1,
-      agentId,
-      promptId: prompt?.id ?? "",
-      promptVersion: prompt?.activeVersion ?? 1,
-      model: initialEvalModel(prompt?.activeModel, localModels),
-      minQualityScore: 80,
-    });
+  function closeDataset() {
+    setDatasetEditor(null);
+    setCandidate(null);
   }
 
-  function editExperiment(change: Partial<CreateEvalExperimentRequest>) {
+  function newDataset() {
     setError(null);
-    setExperimentEditor(current => current ? {...current, ...change} : null);
+    const names = new Set(snapshot?.datasets.map((d) => d.name));
+    let sequence = (snapshot?.datasets.length ?? 0) + 1;
+    while (names.has("Набор примеров " + sequence)) sequence++;
+    setDatasetEditor({ ...emptyDataset(), name: "Набор примеров " + sequence });
+  }
+
+  function newPrompt() {
+    setError(null);
+    setPromptEditor({ promptId: null, content: "", note: "", name: "" });
+  }
+
+  function prepareCheck(prompt: PromptRegistryEntry, version: number) {
+    if (!canRun) return;
+    setError(null);
+    const dataset = selectedDataset ?? snapshot?.datasets[0];
+    if (!dataset) {
+      if (!canDesign) return;
+      setCandidate({ prompt, version });
+      setDatasetEditor({ ...emptyDataset(), name: ("Примеры для «" + prompt.name + "»").slice(0, 120) });
+      return;
+    }
+    editCheck(qualityDraft(dataset, prompt, version, agents[0]?.id ?? ""));
+  }
+
+  function openExperiment() {
+    if (selectedPrompt) prepareCheck(selectedPrompt, selectedPrompt.activeVersion);
   }
 
   function saveExperiment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !canRun || !experimentEditor?.name.trim() || !candidate || candidate.error) return;
-    void mutate(async () => {
-      const created = await api.createEvalExperiment(experimentEditor);
-      target.current = created.id;
-      setSelectedExperimentId(created.id);
-      setDetail(created);
-      return created;
-    }, () => setExperimentEditor(null));
+    if (!experimentEditor?.name.trim() || !canRun || !modelChoice || modelChoice.error) return;
+    void mutate(
+      () => api.createEvalExperiment(experimentEditor),
+      (created) => {
+        target.current = created.id;
+        setSelectedExperimentId(created.id);
+        setDetail(created);
+        setTab("experiments");
+        setExperimentEditor(null);
+      },
+      true,
+    );
   }
 
   function openReview(item: GoldenEvalItem) {
@@ -402,36 +503,103 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
   }
 
   async function promote(prompt: PromptRegistryEntry, version: number, experiment: GoldenEvalExperiment) {
-    const model = experiment.model ?? "auto";
+    if (!canDesign || !canActivateResult(prompt, experiment) || experiment.promptVersion !== version) return;
+    const model = experiment.model ?? "автовыбор";
     const decision = await requestAction({
-      title: "Активировать версию prompt?",
-      description: "Новые запуски агента будут использовать выбранные prompt и модель.",
+      title: "Активировать версию инструкции?",
+      description: "Проверка пройдена. Проверьте версию и модель перед активацией.",
       subject: `${prompt.name} · v${version} · ${model}`,
-      subjectLabel: "Promotion",
-      impact: `Версия v${version} и модель ${model} станут активными после пройденного quality gate. Уже начатые запуски останутся pinned к своим версиям.`,
-      recovery: "Можно продвинуть другую прошедшую gate версию; история экспериментов и предыдущих promotions сохранится.",
+      subjectLabel: "Новая версия",
+      impact: `В новых задачах агент применит версию v${version}. Уже запущенные задачи сохранят прежнюю инструкцию и модель.`,
+      recovery: "Можно активировать другую проверенную версию. История изменений сохранится.",
       confirmLabel: "Активировать версию",
       tone: "accent",
     });
     if (!decision.confirmed) return;
-    void mutate(() => api.promotePrompt(prompt.id, {
-      version,
-      model: experiment.model,
-      experimentId: experiment.id,
-    }));
+    void mutate(
+      () =>
+        api.promotePrompt(prompt.id, {
+          version,
+          model: experiment.model,
+          experimentId: experiment.id,
+        }),
+      () => {
+        setSelectedPromptId(prompt.id);
+        setTab("prompts");
+      },
+    );
   }
 
-  const passingByPromptVersion = useMemo(() => {
-    const result = new Map<string, GoldenEvalExperiment>();
-    for (const experiment of snapshot?.experiments ?? []) {
-      if (experiment.gates.overall !== "pass" || experiment.status !== "completed") continue;
-      result.set(`${experiment.promptId}:${experiment.promptVersion}`, experiment);
-    }
-    return result;
-  }, [snapshot?.experiments]);
+  const passingByPromptVersion = useMemo(
+    () => passingVersions(snapshot?.prompts ?? [], snapshot?.experiments ?? []),
+    [snapshot],
+  );
 
+  const firstAction =
+    !snapshot || !canRun
+      ? null
+      : needsDataset
+        ? canDesign
+          ? { label: "Создать набор примеров", run: newDataset, icon: "plus" as const }
+          : null
+        : needsPrompt
+          ? canDesign
+            ? { label: "Создать инструкцию", run: newPrompt, icon: "plus" as const }
+            : null
+          : { label: "Новая проверка", run: openExperiment, icon: "play" as const };
+  const summary = (
+    <section className="evals-summary" aria-label="Сводка проверок">
+      <div>
+        <span>Версии инструкций</span>
+        <strong>{snapshot?.counts.promptVersions ?? 0}</strong>
+        <small>Инструкций · {snapshot?.counts.prompts ?? 0}</small>
+      </div>
+      <div>
+        <span>Примеры</span>
+        <strong>
+          {snapshot?.datasets.reduce((sum, dataset) => sum + (dataset.versions[0]?.examples.length ?? 0), 0) ?? 0}
+        </strong>
+        <small>Версий наборов · {snapshot?.counts.datasetVersions ?? 0}</small>
+      </div>
+      <div>
+        <span>Проверки</span>
+        <strong>{snapshot?.counts.experiments ?? 0}</strong>
+        <small>Успешных · {snapshot?.counts.passingExperiments ?? 0}</small>
+      </div>
+      <div>
+        <span>{detail?.staleCandidate || detail?.staleJudge ? "Прежний балл" : "Текущая оценка"}</span>
+        <strong>
+          {detail?.qualityScore === null || detail?.qualityScore === undefined ? "—" : `${detail.qualityScore}`}
+        </strong>
+        <small>Порог · {detail?.minQualityScore ?? 80}/100</small>
+      </div>
+    </section>
+  );
   if (loading && !snapshot) {
-    return <main className="main-column section-page evals-page"><div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем оценку качества</strong></div></main>;
+    return (
+      <main className="main-column section-page evals-page">
+        <div className="process-page-loading">
+          <span className="boot-mark" />
+          <strong>Загружаем оценку качества</strong>
+        </div>
+      </main>
+    );
+  }
+
+  if (snapshot && linkedAgent && !linkedPrompt) {
+    return (
+      <main className="main-column section-page evals-page" id="evals">
+        <div className="page-title page-title--section">
+          <div role="alert">
+            <h1>Инструкция недоступна</h1>
+            <p>В выбранном проекте нет инструкции этого агента.</p>
+          </div>
+          <a className="button button--secondary" href="#evals">
+            Все проверки
+          </a>
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -439,199 +607,726 @@ export function EvalsPage({ projectId, agents, models, connections, collections,
       <div className="page-title page-title--section evals-page__title">
         <div>
           <h1>Качество</h1>
-          <p>Неизменяемые datasets, prompt registry и release gate для prompt/model/RAG изменений</p>
+          {!canRun && <p role="status">В этом сеансе нет права на запуск проверок.</p>}
+          {tab === "experiments" && !detail && (
+            <p>Проверяйте ответы агентов на примерах перед сменой инструкции или модели.</p>
+          )}
         </div>
-        <div className="page-title__action-stack">
-          <button className="button button--primary" type="button" onClick={openExperiment} disabled={Boolean(experimentPrerequisite)} aria-describedby={experimentPrerequisite ? "experiment-prerequisite" : undefined}>
-            <Icon name="play" size={17} />Новый эксперимент
+        {firstAction && tab !== "prompts" ? (
+          <button
+            className="button button--primary page-title__action"
+            type="button"
+            disabled={busy}
+            onClick={firstAction.run}
+          >
+            <Icon name={firstAction.icon} size={17} />
+            {firstAction.label}
           </button>
-          {experimentPrerequisite ? <p id="experiment-prerequisite">{experimentPrerequisite}</p> : null}
-        </div>
+        ) : null}
       </div>
 
-      {error ? <button className="evals-error" type="button" onClick={() => snapshot ? setError(null) : void load()}>
-        <Icon name="warning" size={16} />{error}{!snapshot && " Обновить историю"}
-      </button> : null}
-
-      <section className="evals-summary" aria-label="Сводка golden eval">
-        <div><span>Prompt versions</span><strong>{snapshot?.counts.promptVersions ?? 0}</strong><small>{snapshot?.counts.prompts ?? 0} registries</small></div>
-        <div><span>Golden examples</span><strong>{snapshot?.datasets.reduce((sum, dataset) => sum + (dataset.versions[0]?.examples.length ?? 0), 0) ?? 0}</strong><small>{snapshot?.counts.datasetVersions ?? 0} dataset versions</small></div>
-        <div><span>Experiments</span><strong>{snapshot?.counts.experiments ?? 0}</strong><small>{snapshot?.counts.passingExperiments ?? 0} {snapshot?.counts.passingExperiments===1 ? "прошёл" : "прошли"} проверку допуска</small></div>
-        <div><span>{(detail?.staleCandidate || detail?.staleJudge) && detail.qualityScore != null ? "Прежний балл" : "Результат проверки"}</span><strong>{detail?.qualityScore === null || detail?.qualityScore === undefined ? "N/A" : `${detail.qualityScore}`}</strong><small>порог {detail?.minQualityScore ?? 80}/100</small></div>
-      </section>
+      {error && !editOpen ? (
+        <button
+          className="evals-error"
+          type="button"
+          onClick={() => {
+            setError(null);
+            void load();
+          }}
+        >
+          <Icon name="warning" size={16} />
+          {error} · Повторить
+        </button>
+      ) : null}
 
       <PackReleasePanel key={projectId} projectId={projectId} />
+      {tab === "experiments" && !snapshot?.experiments.length && summary}
 
-      <AccessibleTabList activeTab={tab} ariaLabel="Разделы оценки качества" className="evals-tabs" idPrefix="quality" tabs={evalTabs} onChange={setTab} />
+      <AccessibleTabList
+        activeTab={tab}
+        ariaLabel="Разделы оценки качества"
+        className="evals-tabs"
+        idPrefix="quality"
+        tabs={evalTabs}
+        onChange={setTab}
+      />
 
       <TabPanel active={tab === "experiments"} className="evals-workspace" idPrefix="quality" tabId="experiments">
-          <aside className="evals-list">
-            <header><div><strong>Batch runs</strong><small>Dataset × prompt × model</small></div><button type="button" onClick={openExperiment} disabled={Boolean(experimentPrerequisite)} aria-label="Новый эксперимент" aria-describedby={experimentPrerequisite ? "experiment-prerequisite" : undefined}><Icon name="plus" size={15} /></button></header>
+        {!!snapshot?.experiments.length && (
+          <aside className="evals-list" aria-label="Список проверок">
+            <label className="quality-switch">
+              Проверка
+              <select
+                value={selectedExperimentId ?? ""}
+                onChange={(event) => void selectExperiment(event.target.value)}
+              >
+                {snapshot.experiments.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="quality-switch">
+              <button className="button button--secondary" type="button"
+                disabled={!selectedExperimentId || writing}
+                onClick={() => selectedExperimentId && void selectExperiment(selectedExperimentId)}>
+                Обновить проверку
+              </button>
+            </div>
+            <header>
+              <div>
+                <strong>Проверки</strong>
+                <small>Набор, инструкция и модель</small>
+              </div>
+            </header>
             {(snapshot?.experiments ?? []).map((experiment) => (
-              <button className={selectedExperimentId === experiment.id ? "is-active" : ""} type="button" onClick={() => void selectExperiment(experiment.id)} key={experiment.id}>
-                <span><strong>{experiment.name}</strong><small>{experiment.datasetName} v{experiment.datasetVersion} · {experiment.model ?? "auto"}</small></span>
-                <i className={`eval-status eval-status--${experiment.gates.overall}`}>{experiment.qualityScore ?? "—"}</i>
+              <button
+                className={selectedExperimentId === experiment.id ? "is-active" : ""}
+                type="button"
+                onClick={() => void selectExperiment(experiment.id)}
+                key={experiment.id}
+              >
+                <span>
+                  <strong>{experiment.name}</strong>
+                  <small>
+                    {experiment.datasetName} v{experiment.datasetVersion} · {experiment.model ?? "Автовыбор"}
+                  </small>
+                </span>
+                <i className={`eval-status eval-status--${experiment.gates.overall}`}>
+                  {experiment.qualityScore ?? "—"}
+                </i>
               </button>
             ))}
-            {!snapshot?.experiments.length ? <p className="evals-list__empty">Создайте первый experiment после dataset.</p> : null}
           </aside>
+        )}
 
-          <div className="eval-detail">
-            {detail ? (
-              <>
-                <header className="eval-detail__head">
-                  <div><span>EXPERIMENT · {statusCopy[detail.status] ?? detail.status}</span><h2>{detail.name}</h2><p>{detail.datasetName} v{detail.datasetVersion} · {detail.promptName} v{detail.promptVersion} · {detail.model ?? "model auto"}</p></div>
+        <div className="eval-detail">
+          {detail ? (
+            <>
+              <header className="eval-detail__head">
+                <div>
+                  <span>
+                    {detail.status === "completed"
+                      ? "Проверка завершена"
+                      : (statusCopy[detail.status] ?? detail.status)}
+                  </span>
+                  <h2>{detail.name}</h2>
+                  <p>
+                    {detail.datasetName} v{detail.datasetVersion} · {detail.promptName} v{detail.promptVersion} ·{" "}
+                    {detail.model ?? "автовыбор модели"}
+                  </p>
+                </div>
                   <EvalModelScore score={detail.qualityScore} historical={!!(detail.staleCandidate || detail.staleJudge)} />
-                </header>
-                <div className="eval-gates">
-                  <Gate name="completion" value={detail.gates.completion} />
-                  <Gate name="quality" value={detail.gates.quality} />
-                  <Gate name="knowledge" value={detail.gates.knowledge} />
-                  <Gate name="release" value={detail.gates.overall} />
+              </header>
+              <div className="eval-gates">
+                <Gate name="Выполнение" value={detail.gates.completion} />
+                <Gate name="Качество" value={detail.gates.quality} />
+                <Gate name="Знания" value={detail.gates.knowledge} />
+                <Gate name="Выпуск" value={detail.gates.overall} />
+              </div>
+              {canDesign && detailPrompt && canActivateResult(detailPrompt, detail) && (
+                <div className="eval-release">
+                  <span>
+                    Проверка пройдена. Можно активировать v{detail.promptVersion} · {detail.model ?? "автовыбор модели"}
+                    .
+                  </span>
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void promote(detailPrompt, detail.promptVersion, detail)}
+                  >
+                    Активировать версию
+                  </button>
                 </div>
-                <div className="eval-detail__meta">
-                  <span><small>Порог</small>{detail.minQualityScore}/100</span>
-                  <span><small>Примеры</small>{detail.counts.completed}/{detail.counts.total}</span>
-                  <span><small>Human</small>{detail.counts.humanReviewed}</span>
-                  <span><small>Judge</small>{detail.counts.judgeReviewed}</span>
-                  <span><small>Создан</small>{formatDate(detail.createdAt)}</span>
-                </div>
+              )}
+              <div className="eval-detail__meta">
+                <span>
+                  <small>Порог</small>
+                  {detail.minQualityScore}/100
+                </span>
+                <span>
+                  <small>Примеры</small>
+                  {detail.counts.completed}/{detail.counts.total}
+                </span>
+                <span>
+                  <small>Проверено вручную</small>
+                  {detail.counts.humanReviewed}
+                </span>
+                <span>
+                  <small>Оценено моделью</small>
+                  {detail.counts.judgeReviewed}
+                </span>
+                <span>
+                  <small>Создан</small>
+                  {formatDate(detail.createdAt)}
+                </span>
+              </div>
                 <EvalModelNotice candidate={detail.staleCandidate} judge={detail.staleJudge} manual
                   unverified={detail.items.some(item=>!!item.candidateError)} missingJudge={missingJudgeResult(detail)} />
+              {canRun && (
                 <div className="eval-judge-bar">
-                  <div><strong>Дополнительная оценка модели-судьи</strong>
-                    <small>Агат отдельно проверит каждый ответ и сохранит оценку в истории.</small>
+                  <div>
+                    <strong>Оценка другой моделью</strong>
+                    <small>
+                      Запускается отдельно на локальном узле. Контрольная сумма ответа сохраняется в журнале.
+                    </small>
                   </div>
                   <EvalModelField judge value={judgeModel} choice={judgeChoice} onChange={setJudgeModel}
                     disabled={busy || !canRun || detail.gates.completion !== "pass"} />
-                  <button className="button button--secondary" type="button"
+                  <button
+                    className="button button--secondary"
+                    type="button"
                     disabled={busy || !canRun || !!judgeChoice.error || !judgeModel.trim() || detail.gates.completion !== "pass"}
-                    onClick={startJudge}>Запустить судью</button>
+                    onClick={startJudge}
+                  >
+                    Оценить моделью
+                  </button>
                 </div>
-                <div className="eval-items">
-                  {detail.items.map((item) => (
-                    <article className="eval-item" key={item.id}>
-                      <header>
-                        <span className={`status-pill status-pill--${item.runStatus}`}>{statusCopy[item.runStatus] ?? item.runStatus}</span>
-                        <div><strong>{item.position + 1}. {item.name}</strong><small>run {item.runId.slice(0, 8)} · {item.outputCharacters} chars</small></div>
-                        <div className="eval-item__score"><strong>{item.qualityScore ?? "—"}</strong><small>{item.qualitySource ?? "нужна оценка"}</small></div>
-                        <button className="button button--secondary" type="button" onClick={() => openReview(item)} disabled={!canReview || item.runStatus !== "completed"}>Оценить</button>
-                      </header>
-                      <div className="eval-item__body">
-                        <div><span>INPUT</span><p>{item.input}</p></div>
-                        <div><span>REFERENCE</span><p>{item.referenceOutput || "Не задан — используйте rubric"}</p></div>
-                        <div><span>OUTPUT</span><p>{item.output || "Output ещё не получен"}</p></div>
+              )}
+              <div className="eval-items">
+                {detail.items.map((item) => (
+                  <article className="eval-item" key={item.id}>
+                    <header>
+                      <span className={`status-pill status-pill--${item.runStatus}`}>
+                        {statusCopy[item.runStatus] ?? item.runStatus}
+                      </span>
+                      <div>
+                        <strong>
+                          {item.position + 1}. {item.name}
+                        </strong>
+                        <small>
+                          Запуск {item.runId.slice(0, 8)} · {item.outputCharacters} знаков
+                        </small>
                       </div>
-                      {item.deterministicDetails.length ? <div className="eval-checks">{item.deterministicDetails.map((check, index) => <span className={check.pass ? "is-pass" : "is-fail"} key={`${check.kind}-${check.term}-${index}`}>{check.pass ? "✓" : "×"} {check.kind === "required_term" ? "must" : "must not"}: {check.term}</span>)}</div> : null}
+                      <div className="eval-item__score">
+                        <strong>{item.qualityScore ?? "—"}</strong>
+                        <small>{item.qualitySource ? qualitySource[item.qualitySource] : "Нужна оценка"}</small>
+                      </div>
+                      <button
+                        className="button button--secondary"
+                        type="button"
+                        onClick={() => openReview(item)}
+                        disabled={!canReview || item.runStatus !== "completed"}
+                      >
+                        Оценить
+                      </button>
+                    </header>
+                    <div className="eval-item__body">
+                      <div>
+                        <span>Запрос</span>
+                        <p>{item.input}</p>
+                      </div>
+                      <div>
+                        <span>Эталон</span>
+                        <p>{item.referenceOutput || "Нет эталона. Используйте критерии оценки."}</p>
+                      </div>
+                      <div>
+                        <span>Ответ</span>
+                        <p>{item.output || "Ожидаем ответ"}</p>
+                      </div>
+                    </div>
+                    {item.deterministicDetails.length ? (
+                      <div className="eval-checks">
+                        {item.deterministicDetails.map((check, index) => (
+                          <span
+                            className={check.pass ? "is-pass" : "is-fail"}
+                            key={`${check.kind}-${check.term}-${index}`}
+                          >
+                            {check.pass ? "✓" : "×"} {check.kind === "required_term" ? "содержит" : "исключает"}:{" "}
+                            {check.term}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                       {item.candidateError && <p className="eval-item__error">{item.candidateError}</p>}
-                      {item.judgeError && <p className="eval-item__error">Модель-судья. {item.judgeError}</p>}
-                      {item.reviews?.length ? <details className="eval-audit"><summary>Audit trail · {item.reviews.length}</summary>{item.reviews.map((review) => <div key={review.id}><strong>{review.kind} · {review.overallScore}</strong><span>{review.reviewer} · {formatDate(review.createdAt)}</span><p>{review.rationale}</p></div>)}</details> : null}
-                    </article>
-                  ))}
-                </div>
-              </>
-            ) : <div className="eval-empty"><Icon name="repeat" size={28} /><strong>Нет experiments</strong><p>Сначала создайте golden dataset, затем зафиксируйте prompt/model candidate.</p></div>}
-          </div>
+                    {item.judgeError ? <p className="eval-item__error">Ошибка оценки · {item.judgeError}</p> : null}
+                    {item.reviews?.length ? (
+                      <details className="eval-audit">
+                        <summary>История оценок · {item.reviews.length}</summary>
+                        {item.reviews.map((review) => (
+                          <div key={review.id}>
+                            <strong>
+                              {qualitySource[review.kind]} · {review.overallScore}
+                            </strong>
+                            <span>
+                              {review.reviewer} · {formatDate(review.createdAt)}
+                            </span>
+                            <p>{review.rationale}</p>
+                          </div>
+                        ))}
+                      </details>
+                    ) : null}
+                  </article>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="eval-empty">
+              <Icon name="shield" size={32} />
+              <strong>Проверок пока нет</strong>
+              <p>
+                {!firstAction
+                  ? "Для первой проверки нужны набор примеров и инструкция. Их может подготовить проектировщик или администратор."
+                  : needsDataset
+                    ? "Соберите в наборе запросы для агента. Укажите, какие слова вы хотите увидеть в ответе и каких быть не должно."
+                    : needsPrompt
+                      ? "Добавьте инструкцию для агента. Её можно будет проверить на сохранённых примерах."
+                      : "Выберите набор примеров, инструкцию и модель. Здесь появятся результаты проверки."}
+              </p>
+            </div>
+          )}
+        </div>
       </TabPanel>
 
       <TabPanel active={tab === "datasets"} className="registry-layout" idPrefix="quality" tabId="datasets">
-          <aside className="registry-list">
-            <header><div><strong>Golden datasets</strong><small>Каждая версия неизменяема</small></div><button type="button" onClick={() => setDatasetEditor(emptyDataset())} disabled={!canDesign} aria-label="Новый golden dataset"><Icon name="plus" size={15} /></button></header>
-            {(snapshot?.datasets ?? []).map((dataset) => <button className={selectedDatasetId === dataset.id ? "is-active" : ""} type="button" onClick={() => setSelectedDatasetId(dataset.id)} key={dataset.id}><span><strong>{dataset.name}</strong><small>v{dataset.currentVersion} · {dataset.versions[0]?.examples.length ?? 0} examples</small></span><code>{dataset.versions[0]?.contentSha256.slice(0, 7)}</code></button>)}
-          </aside>
-          <div className="registry-detail">
-            {selectedDataset ? <>
-              <header><div><span>GOLDEN DATASET</span><h2>{selectedDataset.name}</h2><p>{selectedDataset.description || "Без описания"}</p></div><button className="button button--secondary" type="button" onClick={() => openDatasetVersion(selectedDataset)} disabled={!canDesign}><Icon name="plus" size={15} />Новая версия</button></header>
-              <div className="registry-versions">{selectedDataset.versions.map((version) => <article key={version.version} ref={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? datasetVersionRef : undefined} data-dataset-version={version.version} data-requested-version={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? "true" : undefined} tabIndex={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? -1 : undefined}><div className="registry-version__head"><strong>v{version.version}{version.active ? " · CURRENT" : ""}</strong><code>{version.contentSha256.slice(0, 12)}</code><time>{formatDate(version.createdAt)}</time></div><p>{version.changeNote || "Без комментария"}</p><ReportDatasetOrigin value={version.knowledgeSnapshot.reportImport} /><div className="dataset-version__stats"><span>{version.examples.length} examples</span><span>{version.rubric.length} rubric criteria</span><span>{version.knowledgeSnapshot.collectionIds?.length ?? 0} knowledge collections</span></div><details><summary>Примеры и rubric</summary>{version.rubric.map((criterion) => <p key={criterion.id}><strong>{criterion.label}</strong> · weight {criterion.weight} · {criterion.description}</p>)}{version.examples.map((example) => <p key={example.id}><strong>{example.position + 1}. {example.name}</strong> · {example.input}</p>)}</details></article>)}</div>
-            </> : <div className="eval-empty"><strong>Dataset не выбран</strong></div>}
-          </div>
+        <aside className="registry-list" aria-label="Список наборов">
+          {!!snapshot?.datasets.length && (
+            <label className="quality-switch">
+              Набор примеров
+              <select value={selectedDatasetId ?? ""} onChange={(event) => setSelectedDatasetId(event.target.value)}>
+                {snapshot.datasets.map((item) => (
+                  <option value={item.id} key={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <header>
+            <div>
+              <strong>Наборы примеров</strong>
+              <small>Каждая версия неизменяема</small>
+            </div>
+            {canDesign && (
+              <button
+                type="button"
+                onClick={newDataset}
+                disabled={busy}
+                title="Новый набор примеров"
+                aria-label="Новый набор примеров"
+              >
+                <Icon name="plus" size={15} />
+              </button>
+            )}
+          </header>
+          {(snapshot?.datasets ?? []).map((dataset) => (
+            <button
+              className={selectedDatasetId === dataset.id ? "is-active" : ""}
+              type="button"
+              onClick={() => setSelectedDatasetId(dataset.id)}
+              key={dataset.id}
+            >
+              <span>
+                <strong>{dataset.name}</strong>
+                <small>
+                  v{dataset.currentVersion} · {dataset.versions[0]?.examples.length ?? 0} примеров
+                </small>
+              </span>
+              <code>{dataset.versions[0]?.contentSha256.slice(0, 7)}</code>
+            </button>
+          ))}
+        </aside>
+        <div className="registry-detail">
+          {selectedDataset ? (
+            <>
+              <header>
+                <div>
+                  <span>Набор примеров</span>
+                  <h2>{selectedDataset.name}</h2>
+                  <p>{selectedDataset.description || "Без описания"}</p>
+                </div>
+                {canDesign && (
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    onClick={() => openDatasetVersion(selectedDataset)}
+                    disabled={busy}
+                  >
+                    <Icon name="plus" size={15} />
+                    Новая версия
+                  </button>
+                )}
+              </header>
+              <div className="registry-versions">
+                {selectedDataset.versions.map((version) => (
+                  <article key={version.version}
+                    data-dataset-version={version.version}
+                    ref={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? datasetVersionRef : undefined}
+                    data-requested-version={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? "true" : undefined}
+                    tabIndex={selectedDataset.id === datasetTarget && version.version === datasetVersionTarget ? -1 : undefined}>
+                    <div className="registry-version__head">
+                      <strong>
+                        v{version.version}
+                        {version.active ? " · текущая" : ""}
+                      </strong>
+                      <code>{version.contentSha256.slice(0, 12)}</code>
+                      <time>{formatDate(version.createdAt)}</time>
+                    </div>
+                    <p>{version.changeNote || "Без комментария"}</p>
+                    <ReportDatasetOrigin value={version.knowledgeSnapshot.reportImport} />
+                    <div className="dataset-version__stats">
+                      <span>{version.examples.length} примеров</span>
+                      <span>{version.rubric.length} критериев</span>
+                      <span>{version.knowledgeSnapshot.collectionIds?.length ?? 0} коллекций</span>
+                    </div>
+                    <details>
+                      <summary>Примеры и критерии</summary>
+                      {version.rubric.map((criterion) => (
+                        <p key={criterion.id}>
+                          <strong>{criterion.label}</strong> · вес {criterion.weight} · {criterion.description}
+                        </p>
+                      ))}
+                      {version.examples.map((example) => (
+                        <p key={example.id}>
+                          <strong>
+                            {example.position + 1}. {example.name}
+                          </strong>{" "}
+                          · {example.input}
+                        </p>
+                      ))}
+                    </details>
+                  </article>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="eval-empty">
+              <strong>Выберите набор примеров</strong>
+            </div>
+          )}
+        </div>
       </TabPanel>
 
       <TabPanel active={tab === "prompts"} className="registry-layout" idPrefix="quality" tabId="prompts">
-          <aside className="registry-list">
-            <header><div><strong>Prompt registry</strong><small>Immutable versions + active alias</small></div><button type="button" onClick={() => setPromptEditor({ promptId: null, content: "", note: "", name: "" })} disabled={!canDesign} aria-label="Новый prompt"><Icon name="plus" size={15} /></button></header>
-            {(snapshot?.prompts ?? []).map((prompt) => <button className={selectedPromptId === prompt.id ? "is-active" : ""} type="button" onClick={() => setSelectedPromptId(prompt.id)} key={prompt.id}><span><strong>{prompt.name}</strong><small>{prompt.agentName ?? "standalone"} · active v{prompt.activeVersion}</small></span><code>{prompt.versions.length}v</code></button>)}
-          </aside>
-          <div className="registry-detail">
-            {selectedPrompt ? <>
-              <header><div><span>PROMPT REGISTRY</span><h2>{selectedPrompt.name}</h2><p>{selectedPrompt.agentName ? `Агент: ${selectedPrompt.agentName}` : "Standalone prompt"} · model {selectedPrompt.activeModel ?? "auto"}</p></div><button className="button button--secondary" type="button" onClick={() => openPromptVersion(selectedPrompt)} disabled={!canDesign}><Icon name="plus" size={15} />Новая версия</button></header>
-              <div className="registry-versions">{selectedPrompt.versions.map((version) => {
-                const passing = passingByPromptVersion.get(`${selectedPrompt.id}:${version.version}`);
-                return <article className={version.active ? "is-active" : ""} key={version.version}><div className="registry-version__head"><strong>v{version.version}{version.active ? " · ACTIVE" : ""}</strong><code>{version.contentSha256.slice(0, 12)}</code><time>{formatDate(version.createdAt)}</time></div><pre>{version.content}</pre><footer><span>{version.changeNote || "Без комментария"} · {version.createdBy}</span>{!version.active ? <button className="button button--secondary" type="button" disabled={!canDesign || !passing || busy} onClick={() => { if (passing) void promote(selectedPrompt, version.version, passing); }}>{passing ? `Promote · score ${passing.qualityScore}` : "Нужен PASS experiment"}</button> : null}</footer></article>;
-              })}</div>
-            </> : <div className="eval-empty"><strong>Prompt не выбран</strong></div>}
-          </div>
+        <aside className="registry-list" aria-label="Список инструкций">
+          {!!snapshot?.prompts.length && (
+            <label className="quality-switch">
+              Инструкция
+              <select value={selectedPromptId ?? ""} onChange={(event) => setSelectedPromptId(event.target.value)}>
+                {snapshot.prompts.map((p) => (
+                  <option value={p.id} key={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <header>
+            <div>
+              <strong>Инструкции</strong>
+              <small>Версии и активная инструкция</small>
+            </div>
+            {canDesign && (
+              <button
+                type="button"
+                onClick={newPrompt}
+                disabled={busy}
+                title="Новая инструкция"
+                aria-label="Новая инструкция"
+              >
+                <Icon name="plus" size={15} />
+              </button>
+            )}
+          </header>
+          {(snapshot?.prompts ?? []).map((prompt) => (
+            <button
+              className={selectedPromptId === prompt.id ? "is-active" : ""}
+              type="button"
+              onClick={() => setSelectedPromptId(prompt.id)}
+              key={prompt.id}
+            >
+              <span>
+                <strong>{prompt.name}</strong>
+                <small>
+                  {prompt.agentName ?? "без агента"} · активна v{prompt.activeVersion}
+                </small>
+              </span>
+              <code>{prompt.versions.length}v</code>
+            </button>
+          ))}
+        </aside>
+        <div className="registry-detail">
+          {selectedPrompt ? (
+            <>
+              <header>
+                <div>
+                  <span>Инструкция</span>
+                  <h2 id="quality-instruction" tabIndex={-1}>
+                    {selectedPrompt.name}
+                  </h2>
+                  <p>
+                    {selectedPrompt.agentName ? `Агент: ${selectedPrompt.agentName}` : "Без привязки к агенту"} · модель{" "}
+                    {selectedPrompt.activeModel ?? "Автовыбор"}
+                  </p>
+                </div>
+                {canDesign && (
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    onClick={() => openPromptVersion(selectedPrompt)}
+                    disabled={busy}
+                  >
+                    <Icon name="plus" size={15} />
+                    Новая версия
+                  </button>
+                )}
+              </header>
+              <div className="registry-versions">
+                {selectedPrompt.versions.map((version) => {
+                  const passing = passingByPromptVersion.get(`${selectedPrompt.id}:${version.version}`);
+                  return (
+                    <article className={version.active ? "is-active" : ""} key={version.version}>
+                      <div className="registry-version__head">
+                        <strong>
+                          v{version.version}
+                          {version.active ? " · активная" : ""}
+                        </strong>
+                        <time>{formatDate(version.createdAt)}</time>
+                      </div>
+                      <pre>{version.content}</pre>
+                      <details>
+                        <summary>Об изменении</summary>
+                        <p>
+                          {version.changeNote || "Без комментария"} · {version.createdBy}
+                        </p>
+                        <p>
+                          Контрольная сумма <code>{version.contentSha256}</code>
+                        </p>
+                      </details>
+                      {(canDesign || (canRun && !needsDataset)) && (
+                        <footer className="quality-version-actions">
+                          <button
+                            className="button button--secondary"
+                            type="button"
+                            disabled={busy || !canRun}
+                            onClick={() => prepareCheck(selectedPrompt, version.version)}
+                          >
+                            <Icon name="play" size={16} />
+                            Проверить v{version.version}
+                          </button>
+                          {canDesign && passing && (
+                            <button
+                              className="button button--primary"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void promote(selectedPrompt, version.version, passing)}
+                            >
+                              Активировать · {passing.model ?? "автовыбор"} · {passing.qualityScore}/100
+                            </button>
+                          )}
+                        </footer>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="eval-empty">
+              <strong>Выберите инструкцию</strong>
+            </div>
+          )}
+        </div>
       </TabPanel>
 
-      <datalist id="eval-model-options">{models.filter(model=>!model.trim().startsWith("connection:")).map((model) => <option value={model} key={model} />)}</datalist>
+      {(tab !== "experiments" || !!snapshot?.experiments.length) && (
+        <details className="quality-summary">
+          <summary>Сводка по проекту</summary>
+          {summary}
+        </details>
+      )}
+      <datalist id="eval-model-options">
+        {models.filter((model) => !model.trim().startsWith("connection:")).map((model) => (
+          <option value={model} key={model} />
+        ))}
+      </datalist>
 
-      {promptEditor ? <Modal title={promptEditor.promptId ? `Новая версия · ${promptEditor.name}` : "Новый standalone prompt"} subtitle="Сохранённую версию нельзя изменить; promotion требует PASS experiment." onClose={() => setPromptEditor(null)}><form className="eval-form" onSubmit={savePrompt}>{!promptEditor.promptId ? <label className="field"><span>Название</span><input required maxLength={120} value={promptEditor.name} onChange={(event) => setPromptEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label> : null}<label className="field"><span>Prompt</span><textarea required rows={12} maxLength={20_000} value={promptEditor.content} onChange={(event) => setPromptEditor((current) => current ? { ...current, content: event.target.value } : current)} /></label><label className="field"><span>Комментарий версии</span><input maxLength={1_000} value={promptEditor.note} onChange={(event) => setPromptEditor((current) => current ? { ...current, note: event.target.value } : current)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setPromptEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Зафиксировать версию</button></div></form></Modal> : null}
-
-      {datasetEditor ? <Modal title={datasetEditor.datasetId ? `Новая версия · ${datasetEditor.name}` : "Новый golden dataset"} subtitle="Reference хранится для reviewer/judge; deterministic checks используют только явные must/must not фразы." onClose={() => setDatasetEditor(null)}><form className="eval-form eval-dataset-form" onSubmit={saveDataset}><div className="eval-form__grid"><label className="field"><span>Название</span><input required disabled={Boolean(datasetEditor.datasetId)} maxLength={120} value={datasetEditor.name} onChange={(event) => setDatasetEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label><label className="field"><span>Комментарий версии</span><input maxLength={1_000} value={datasetEditor.changeNote} onChange={(event) => setDatasetEditor((current) => current ? { ...current, changeNote: event.target.value } : current)} /></label></div><label className="field"><span>Описание</span><input maxLength={2_000} value={datasetEditor.description} onChange={(event) => setDatasetEditor((current) => current ? { ...current, description: event.target.value } : current)} /></label><section className="eval-form-section"><header><div><strong>Human rubric</strong><small>Weighted score 0–100</small></div><button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, rubric: [...current.rubric, { id: `criterion_${current.rubric.length + 1}`, label: "", description: "", weight: 1 }] } : current)}><Icon name="plus" size={14} />Критерий</button></header>{datasetEditor.rubric.map((criterion, index) => <div className="rubric-row" key={`${criterion.id}-${index}`}><input required placeholder="ID" value={criterion.id} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, id: event.target.value } : item) } : current)} /><input required placeholder="Название критерия" value={criterion.label} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, label: event.target.value } : item) } : current)} /><input placeholder="Описание" value={criterion.description} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, description: event.target.value } : item) } : current)} /><input type="number" min={0.1} max={100} step={0.1} value={criterion.weight} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, weight: Number(event.target.value) } : item) } : current)} /><button type="button" aria-label="Удалить критерий" onClick={() => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.filter((_item, itemIndex) => itemIndex !== index) } : current)}><Icon name="trash" size={14} /></button></div>)}</section><section className="eval-form-section"><header><div><strong>Golden examples</strong><small>От 1 до 200</small></div><button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, examples: [...current.examples, emptyExample()] } : current)}><Icon name="plus" size={14} />Пример</button></header>{datasetEditor.examples.map((example, index) => <article className="example-editor" key={index}><header><strong>Пример {index + 1}</strong>{datasetEditor.examples.length > 1 ? <button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, examples: current.examples.filter((_item, itemIndex) => itemIndex !== index) } : current)}><Icon name="trash" size={14} /></button> : null}</header><input placeholder="Название" maxLength={120} value={example.name} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item) } : current)} /><textarea required rows={3} placeholder="Input" value={example.input} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, input: event.target.value } : item) } : current)} /><textarea rows={3} placeholder="Reference output для human/judge" value={example.referenceOutput} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, referenceOutput: event.target.value } : item) } : current)} /><div className="eval-form__grid"><input placeholder="Must contain: через запятую" value={example.requiredTerms} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, requiredTerms: event.target.value } : item) } : current)} /><input placeholder="Must not contain: через запятую" value={example.forbiddenTerms} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, forbiddenTerms: event.target.value } : item) } : current)} /></div>{collections.length ? <div className="example-editor__collections"><span>Knowledge snapshot</span>{collections.map((collection) => <label key={collection.id}><input type="checkbox" checked={example.knowledgeCollectionIds.includes(collection.id)} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, knowledgeCollectionIds: event.target.checked ? [...item.knowledgeCollectionIds, collection.id] : item.knowledgeCollectionIds.filter((id) => id !== collection.id) } : item) } : current)} />{collection.name}</label>)}</div> : null}</article>)}</section><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setDatasetEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Зафиксировать dataset</button></div></form></Modal> : null}
-
-      {experimentEditor && candidate && <Modal title="Новый эксперимент"
-        subtitle="У каждого ответа сохраняются версия набора, инструкция и выбранная модель."
-        onClose={() => { if (!busy) setExperimentEditor(null); }}>
-        <form className="eval-form" onSubmit={saveExperiment}>
-          <label className="field"><span>Название</span>
-            <input required maxLength={120} autoFocus value={experimentEditor.name} disabled={busy}
-              onChange={event => editExperiment({name: event.target.value})} />
-          </label>
-          <div className="eval-form__grid">
-            <label className="field"><span>Набор примеров</span>
-              <select required disabled={busy} value={experimentEditor.datasetId} onChange={event => {
-                const dataset = snapshot?.datasets.find(item => item.id === event.target.value);
-                if (dataset) editExperiment({datasetId: dataset.id, datasetVersion: dataset.currentVersion});
-              }}>
-                {snapshot?.datasets.map(dataset =>
-                  <option value={dataset.id} key={dataset.id}>{dataset.name} · v{dataset.id===experimentEditor.datasetId
-                    ? experimentEditor.datasetVersion : dataset.currentVersion}</option>)}
-              </select>
+      {promptEditor ? (
+        <Modal
+          error={error}
+          busy={busy}
+          title={promptEditor.promptId ? `Новая версия · ${promptEditor.name}` : "Новая инструкция"}
+          subtitle="Сохранение не меняет рабочую инструкцию. Проверку вы запустите отдельно."
+          onClose={() => setPromptEditor(null)}
+        >
+          <form className="eval-form" onSubmit={savePrompt}>
+            {!promptEditor.promptId ? (
+              <label className="field">
+                <span>Название</span>
+                <input
+                  required
+                  data-autofocus
+                  maxLength={120}
+                  value={promptEditor.name}
+                  onChange={(event) =>
+                    setPromptEditor((current) => (current ? { ...current, name: event.target.value } : current))
+                  }
+                />
+              </label>
+            ) : null}
+            <label className="field">
+              <span>Инструкция</span>
+              <textarea
+                required
+                data-autofocus={promptEditor.promptId ? "" : undefined}
+                rows={10}
+                maxLength={20_000}
+                value={promptEditor.content}
+                onChange={(event) =>
+                  setPromptEditor((current) => (current ? { ...current, content: event.target.value } : current))
+                }
+              />
             </label>
-            <label className="field"><span>Версия инструкции</span>
-              <select required disabled={busy} value={experimentEditor.promptId + ":" + experimentEditor.promptVersion}
-                onChange={event => {
-                  const [id, version] = event.target.value.split(":");
-                  const prompt = snapshot?.prompts.find(item => item.id === id);
-                  if (prompt) editExperiment({promptId: prompt.id, promptVersion: Number(version),
-                    agentId: prompt.agentId ?? experimentEditor.agentId,
-                    model: modelAfterPromptChange(experimentEditor, prompt, localModels, modelEdited)});
-                }}>
-                {snapshot?.prompts.flatMap(prompt => prompt.versions.map(version =>
-                  <option value={prompt.id + ":" + version.version} key={prompt.id + ":" + version.version}>
-                    {prompt.name} · v{version.version}{version.active ? " · действует" : ""}
-                  </option>))}
-              </select>
+            <label className="field">
+              <span>Комментарий версии</span>
+              <input
+                maxLength={1_000}
+                value={promptEditor.note}
+                onChange={(event) =>
+                  setPromptEditor((current) => (current ? { ...current, note: event.target.value } : current))
+                }
+              />
             </label>
-          </div>
-          <div className="eval-form__grid">
-            <label className="field"><span>Агент</span>
-              <select required disabled={busy} value={experimentEditor.agentId}
-                onChange={event => editExperiment({agentId: event.target.value})}>
-                {agents.map(agent => <option value={agent.id} key={agent.id}>{agent.name}</option>)}
-              </select>
-            </label>
-            <EvalModelField value={experimentEditor.model} choice={candidate} disabled={busy}
-              onChange={value => {
-                setModelEdited(true);
-                editExperiment({model: value || null});
-              }} />
-          </div>
-          <label className="field"><span>Порог качества · {experimentEditor.minQualityScore}/100</span>
-            <input type="range" min={0} max={100} step={1} value={experimentEditor.minQualityScore} disabled={busy}
-              onChange={event => editExperiment({minQualityScore: Number(event.target.value)})} />
-          </label>
-          {error && <p role="alert" className="eval-item__error">{error}</p>}
-          <div className="dialog-actions">
-            <button className="button button--secondary" type="button" disabled={busy}
-              onClick={() => setExperimentEditor(null)}>Отмена</button>
-            <button className="button button--primary" type="submit"
-              disabled={busy || !canRun || !experimentEditor.name.trim() || !!candidate.error}>Запустить эксперимент</button>
-          </div>
-        </form>
-      </Modal>}
+            <div className="dialog-actions eval-prompt-actions">
+              <button
+                className="button button--secondary"
+                type="button"
+                onClick={() => setPromptEditor(null)}
+                disabled={busy}
+              >
+                Отмена
+              </button>
+              <button
+                className={promptEditor.promptId ? "button button--secondary" : "button button--primary"}
+                type="submit"
+                disabled={busy}
+              >
+                Сохранить версию
+              </button>
+              {promptEditor.promptId && (
+                <button className="button button--primary" type="submit" value="verify" disabled={busy}>
+                  Сохранить и проверить
+                </button>
+              )}
+            </div>
+          </form>
+        </Modal>
+      ) : null}
 
-      {reviewItem ? <Modal title={`Human rubric · ${reviewItem.name}`} subtitle="Оценка добавляется в audit trail; прежние review не перезаписываются." onClose={() => setReviewItem(null)}><form className="eval-form" onSubmit={saveReview}>{reviewItem.rubric.length ? reviewItem.rubric.map((criterion) => <label className="field eval-score-field" key={criterion.id}><span>{criterion.label} · weight {criterion.weight}<b>{reviewScores[criterion.id] ?? 80}</b></span><small>{criterion.description}</small><input type="range" min={0} max={100} step={1} value={reviewScores[criterion.id] ?? 80} onChange={(event) => setReviewScores((current) => ({ ...current, [criterion.id]: Number(event.target.value) }))} /></label>) : <label className="field eval-score-field"><span>Итоговая оценка<b>{reviewScores.overall ?? 80}</b></span><input type="range" min={0} max={100} step={1} value={reviewScores.overall ?? 80} onChange={(event) => setReviewScores({ overall: Number(event.target.value) })} /></label>}<label className="field"><span>Обоснование</span><textarea required rows={5} maxLength={4_000} value={reviewRationale} onChange={(event) => setReviewRationale(event.target.value)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setReviewItem(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Сохранить review</button></div></form></Modal> : null}
+      {datasetEditor && (
+        <Modal
+          error={error}
+          busy={busy}
+          title={datasetEditor.datasetId ? `Новая версия · ${datasetEditor.name}` : "Новый набор примеров"}
+          subtitle="Укажите фразы для автоматической проверки. Без них ответ можно оценить вручную."
+          onClose={closeDataset}
+        >
+          <EvalDatasetForm
+            draft={datasetEditor}
+            collections={collections}
+            busy={busy}
+            continueAfterSave={Boolean(candidate)}
+            onChange={setDatasetEditor}
+            onSubmit={saveDataset}
+            onClose={closeDataset}
+          />
+        </Modal>
+      )}
+
+      {experimentEditor && snapshot && modelChoice ? (
+        <Modal
+          error={error}
+          busy={busy}
+          title="Новая проверка"
+          subtitle="Набор, инструкция и модель будут одинаковыми для всех примеров."
+          onClose={() => setExperimentEditor(null)}
+        >
+          <ExperimentForm
+            value={experimentEditor}
+            choice={modelChoice}
+            localModels={localModels}
+            targets={snapshot}
+            agents={agents}
+            busy={busy}
+            onSubmit={saveExperiment}
+            onClose={() => setExperimentEditor(null)}
+            onChange={(next) => { setError(null); setExperimentEditor(next); }}
+          />
+        </Modal>
+      ) : null}
+
+      {reviewItem ? (
+        <Modal
+          error={error}
+          busy={busy}
+          title={`Критерии ручной оценки · ${reviewItem.name}`}
+          subtitle="Оценка сохранится в журнале. Предыдущие оценки останутся в истории."
+          onClose={() => setReviewItem(null)}
+        >
+          <form className="eval-form" onSubmit={saveReview}>
+            {reviewItem.rubric.length ? (
+              reviewItem.rubric.map((criterion) => (
+                <label className="field eval-score-field" key={criterion.id}>
+                  <span>
+                    {criterion.label} · вес {criterion.weight}
+                    <b>{reviewScores[criterion.id] ?? 80}</b>
+                  </span>
+                  <small>{criterion.description}</small>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={reviewScores[criterion.id] ?? 80}
+                    onChange={(event) =>
+                      setReviewScores((current) => ({ ...current, [criterion.id]: Number(event.target.value) }))
+                    }
+                  />
+                </label>
+              ))
+            ) : (
+              <label className="field eval-score-field">
+                <span>
+                  Итоговая оценка<b>{reviewScores.overall ?? 80}</b>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={reviewScores.overall ?? 80}
+                  onChange={(event) => setReviewScores({ overall: Number(event.target.value) })}
+                />
+              </label>
+            )}
+            <label className="field">
+              <span>Обоснование</span>
+              <textarea
+                required
+                rows={5}
+                maxLength={4_000}
+                value={reviewRationale}
+                onChange={(event) => setReviewRationale(event.target.value)}
+              />
+            </label>
+            <div className="dialog-actions">
+              <button
+                className="button button--secondary"
+                type="button"
+                onClick={() => setReviewItem(null)}
+                disabled={busy}
+              >
+                Отмена
+              </button>
+              <button className="button button--primary" type="submit" disabled={busy}>
+                Сохранить оценку
+              </button>
+            </div>
+          </form>
+        </Modal>
+      ) : null}
     </main>
   );
 }

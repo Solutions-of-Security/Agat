@@ -272,7 +272,7 @@ test("a handoff ignores a process created earlier in this tab", async ({page, re
   const {instance} = start(store, false);
   await page.goto(base + "/#processes?packId=internal-report");
   const dialog = page.getByRole("dialog", {name: "Новый процесс"});
-  await dialog.getByLabel("Источник процесса").selectOption("basic");
+  await dialog.getByRole("group", {name: "Источник процесса"}).getByRole("button", {name: "Базовая схема"}).click();
   await dialog.getByLabel("Название", {exact: true}).fill("Соседняя схема");
   await dialog.getByRole("button", {name: "Создать процесс", exact: true}).click();
   const title = page.getByLabel("Название процесса", {exact: true});

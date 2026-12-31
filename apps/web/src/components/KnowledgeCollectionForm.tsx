@@ -58,13 +58,13 @@ export function KnowledgeCollectionForm({ models, busy, creating, onCreate, onCl
           <textarea name="description" rows={2} maxLength={1_000} disabled={busy} placeholder="Какие документы здесь собраны" />
         </label>
       </div>
-      <details className="knowledge-create__settings" ref={settings} onInvalidCapture={() => {
+      <details className="knowledge-create__settings knowledge-form__advanced" ref={settings} onInvalidCapture={() => {
         // Reveal invalid inputs before the browser tries to focus them.
         if (settings.current) settings.current.open = true;
       }}>
         <summary><Icon name="chevron" size={16} />Настройки поиска</summary>
         <div className="knowledge-create__fields">
-          <label className="field"><span>Embedding-модель</span>
+          <label className="field"><span>Модель для поиска</span>
             <input name="embeddingModel" required pattern=".*\S.*" maxLength={200} value={model} disabled={busy}
               onChange={event => setModel(event.target.value)} list={id + "-models"} aria-describedby={id + "-model"} />
           </label>

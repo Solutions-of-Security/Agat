@@ -189,7 +189,7 @@ test("switching transports restores the HTTP draft without sharing credentials o
     await page.getByRole("button", { name: "Настроить сервер" }).click();
     const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
     const transport = dialog.getByRole("combobox", { name: /^Transport/ });
-    const credentials = dialog.getByRole("combobox", { name: /^Credentials/ });
+    const credentials = dialog.getByRole("combobox", { name: /^Секрет/ });
     const trust = dialog.getByRole("checkbox", { name: /Доверять annotations/ });
     const url = dialog.getByRole("textbox", { name: /Streamable HTTP/ });
     await expect(trust).not.toBeChecked();
@@ -526,7 +526,7 @@ test("new WASI draft keeps the latest valid upload when transports change", asyn
     await page.goto(origin + "/#tools");
     await page.getByRole("button", { name: "Добавить сервер" }).click();
     const dialog = page.getByRole("dialog", { name: "Новый MCP-сервер" });
-    await dialog.getByPlaceholder("Внутренний CRM").fill("Чтение");
+    await dialog.getByPlaceholder("Внутренняя CRM").fill("Чтение");
     await dialog.getByPlaceholder("crm", { exact: true }).fill("files");
     const select = dialog.getByRole("combobox", { name: /^Transport/ });
     await select.selectOption("wasi");

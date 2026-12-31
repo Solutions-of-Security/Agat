@@ -1,13 +1,16 @@
-import type { CreateProcessRequest, ProcessTemplateCatalog } from "./types";
+import { matchesSearch, searchTerms } from "./searchText";
+import type { Agent, CreateProcessRequest, ProcessTemplateCatalog } from "./types";
+
+export type ProcessSource = "pack" | "catalog" | "project" | "basic";
 
 export type CatalogProcessTemplate = ProcessTemplateCatalog["templates"][number];
 
 export function filterProcessTemplates(templates: CatalogProcessTemplate[], categoryId: string, query: string) {
-  const terms = query.trim().toLocaleLowerCase("ru").split(/\s+/).filter(Boolean);
+  const terms = searchTerms(query);
   return templates.filter((template) => {
     if (categoryId && template.categoryId !== categoryId) return false;
-    const text = [template.name, template.description, template.outcome, template.id, ...template.inputs].join(" ").toLocaleLowerCase("ru");
-    return terms.every((term) => text.includes(term));
+    const text = [template.name, template.description, template.outcome, template.id, ...template.inputs].join(" ");
+    return matchesSearch(text, terms);
   });
 }
 
@@ -20,6 +23,12 @@ export function suggestedProcessName(name: string, existingNames: string[]): str
     const candidate = `${base.slice(0, 100 - suffix.length)}${suffix}`;
     if (!names.has(candidate.toLocaleLowerCase("ru"))) return candidate;
   }
+}
+
+// A role name by itself does not identify an agent. Only use an explicit built-in ID and matching name.
+export function matchingTemplateAgents(template: Pick<CatalogProcessTemplate, "roles">, agents: Pick<Agent, "id" | "name" | "isBuiltIn">[]) {
+  const builtIns = new Map(agents.filter((agent) => agent.isBuiltIn).map((agent) => [agent.id, agent.name]));
+  return Object.fromEntries(template.roles.filter((role) => builtIns.get(role.id) === role.name).map((role) => [role.id, role.id]));
 }
 
 export function catalogProcessRequest(

@@ -83,7 +83,6 @@ function runtimeNotification({connected, createdAt}: RuntimeChange): AppNotifica
 
 export function buildNotifications(source: NotificationSource, change: RuntimeChange | null = null): AppNotification[] {
   const runById = new Map(source.runs.map((run) => [run.id, run]));
-  const approvalRunIds = new Set(source.approvals.map((approval) => approval.runId));
 
   const approvals: AppNotification[] = source.approvals.map((approval) => {
     const run = runById.get(approval.runId);
@@ -91,8 +90,10 @@ export function buildNotifications(source: NotificationSource, change: RuntimeCh
     return {
       id: `approval:${mcp ? approval.callId : approval.stageId}`,
       tone: "action",
-      title: mcp ? `MCP: требуется решение` : "Требуется согласование",
-      message: `${approval.runName} · ${approval.agentName}. ${approval.summary}`,
+      title: mcp ? "Согласование инструмента" : approval.mode === "input" ? "Нужно заполнить форму" : "Требуется согласование",
+      message: mcp
+        ? `${approval.runName} · Получено решений ${approval.approvalCount} из ${approval.requiredApprovals}`
+        : `${approval.runName} · ${approval.agentName}. ${approval.summary}`,
       source: mcp ? approval.toolName : "Запуск",
       createdAt: mcp ? approval.createdAt : run?.updatedAt ?? source.generatedAt,
       targetView: "approvals",
@@ -103,14 +104,15 @@ export function buildNotifications(source: NotificationSource, change: RuntimeCh
 
   const events: AppNotification[] = source.events
     .filter((event) => event.level === "warn" || event.level === "error")
-    .filter((event) => !(event.runId && approvalRunIds.has(event.runId) && event.type.toLowerCase().includes("approval")))
+    // The queue is authoritative. Request events outlive their decision in the audit log.
+    .filter((event) => !["approval.waiting", "approval.requested", "mcp.approval.requested"].includes(event.type))
     .slice(-20)
     .map((event) => {
       const run = event.runId ? runById.get(event.runId) : null;
       return {
         id: `event:${event.id}`,
         tone: event.level === "error" ? "error" : "warning",
-        title: event.level === "error" ? "Ошибка выполнения" : "Требует внимания",
+        title: event.type.endsWith("approval.rejected") ? "Запрос отклонён" : event.level === "error" ? "Ошибка выполнения" : "Требует внимания",
         message: event.message,
         source: run?.name ?? "Системное событие",
         createdAt: event.createdAt,

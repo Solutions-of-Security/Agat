@@ -15,7 +15,7 @@ test("a new indexing worker is reflected in a pending collection without a docum
   const hint = article.getByText(/Задания сохранены/);
   await expect(hint).toContainText(model);
   await article.getByRole("button", { name: "Документ", exact: true }).click();
-  const draft = article.getByLabel("Название", { exact: true });
+  const draft = article.getByLabel("Название документа", { exact: true });
   await draft.fill("Пока не отправлено");
   const node = store.registerNode({ name: "available", platform: "test", models: ["local"], enrollmentToken: "fixture", embeddingModels: [model] });
   await expect(page.locator(".knowledge-locality strong")).toContainText("1", { timeout: 22_000 });
@@ -100,7 +100,7 @@ test("failed final snapshot recovers on a fresh overview without a second docume
   await page.goto(base + "/#knowledge");
   await expect(article.getByText("В очереди", { exact: true })).toBeVisible();
   await article.getByRole("button", { name: "Документ", exact: true }).click();
-  const draft = article.getByLabel("Название", { exact: true });
+  const draft = article.getByLabel("Название документа", { exact: true });
   await draft.fill("Незаконченный ввод");
   let fail = true;
   await page.route("**/api/v1/knowledge", route => fail
@@ -113,7 +113,7 @@ test("failed final snapshot recovers on a fresh overview without a second docume
   await expect(page.getByText(/Сведения о документах могут быть устаревшими/)).toBeVisible({ timeout: 22_000 });
   await expect(article.getByRole("button", { name: "Переиндексировать Заключение" })).toBeDisabled();
   await expect(article.getByText(/Задания сохранены/)).toHaveCount(0);
-  await expect(article.getByRole("button", { name: "Загрузить и разобрать" })).toBeDisabled();
+  await expect(article.getByRole("button", { name: "Загрузить и индексировать" })).toBeDisabled();
   fail = false;
   store.registerNode({ name: "new", platform: "test", models: ["local"], embeddingModels: ["unrelated"] });
   await expect(article.getByText("Готов", { exact: true })).toBeVisible({ timeout: 22_000 });

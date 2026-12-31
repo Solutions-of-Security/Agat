@@ -1,6 +1,15 @@
 import type { ReactNode, SVGProps } from "react";
 
 export type IconName =
+  | "home"
+  | "bot"
+  | "analytics"
+  | "pencil"
+  | "document"
+  | "copy"
+  | "settings"
+  | "sliders"
+  | "approved"
   | "agents"
   | "bell"
   | "box"
@@ -57,6 +66,15 @@ export function Icon({ name, size = 20, ...props }: IconProps) {
   };
 
   const paths: Record<IconName, ReactNode> = {
+    home: <path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/>,
+    bot: <><rect x="3" y="7" width="18" height="14" rx="4"/><path d="M12 7V3M1 13v2m22-2v2M8.5 13v2m7-2v2"/><circle cx="12" cy="3" r="1"/></>,
+    analytics: <path d="M4 20v-7h4v7m2-3V8h4v12m2-5V3h4v17"/>,
+    pencil: <><path d="M20.3 7.7a2.83 2.83 0 0 0-4-4L4 16l-1 5 5-1Z"/><path d="m14 6 4 4"/></>,
+    document: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 12h8m-8 4h6"/></>,
+    copy: <><rect x="8" y="7" width="12" height="14" rx="2"/><path d="M5 17H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1"/></>,
+    settings: <><path d="m10 2-.6 2.3-1.8.8-2.1-1.2-2.8 3L4 9l-.7 1.7L1.5 11v3l2 .6.8 1.8-1.1 2 2.7 2.5 2-1.2 1.9.7.6 2H14l.6-2.1 1.8-.9 2.1 1.1 2.5-2.7-1.1-2 .7-1.8 2-.6V10l-2.2-.5-.8-1.9 1.1-2L18 3l-2 1.2-1.8-.6-.5-1.6Z"/><circle cx="12" cy="12" r="3.5"/></>,
+    sliders: <><path d="M3 5h5m4 0h9M3 12h10m4 0h4M3 19h3m4 0h11"/><circle cx="10" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="19" r="2"/></>,
+    approved: <><circle cx="12" cy="12" r="9.25"/><path d="m8 12 2.7 2.7 5.4-5.4"/></>,
     agents: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></>,
     back: <><path d="m15 18-6-6 6-6"/><path d="M9 12h11"/></>,
     bell: <><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></>,

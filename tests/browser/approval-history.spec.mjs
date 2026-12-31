@@ -161,7 +161,7 @@ test("notification and old run links cannot confuse two approvals on the same ru
   await expect(focusTarget).toBeFocused();
   approvals.pop();
   await nextOverview();
-  const missing = main.getByRole("heading", { name: "Согласование недоступно" });
+  const missing = main.getByRole("heading", { name: "Запрос недоступен" });
   await expect(missing).toBeVisible();
   await expect(main.locator(".approval-decision")).toHaveCount(0);
   await page.reload();

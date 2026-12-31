@@ -14,10 +14,11 @@ import { Icon } from "./Icon";
 interface BottomNavProps {
   activeView: ViewId;
   roles: AgatRole[];
+  pendingCount: number;
   onNavigate: (view: ViewId) => void;
 }
 
-export function BottomNav({ activeView, roles, onNavigate }: BottomNavProps) {
+export function BottomNav({ activeView, roles, pendingCount, onNavigate }: BottomNavProps) {
   const primaryItems = useMemo(() => getPrimaryNavigation(roles), [roles]);
   const groups = useMemo(() => getNavigationGroups(roles), [roles]);
   const pinnedView = getMobilePinnedView(roles);
@@ -55,6 +56,9 @@ export function BottomNav({ activeView, roles, onNavigate }: BottomNavProps) {
               key={item.id}
             >
               <Icon name={item.icon} />
+              {item.id === "approvals" && pendingCount > 0 ? (
+                <span className="pending-count" aria-label={`Ожидают решения · ${pendingCount}`}>{pendingCount}</span>
+              ) : null}
               <span>{item.label}</span>
             </button>
           );
@@ -77,7 +81,7 @@ export function BottomNav({ activeView, roles, onNavigate }: BottomNavProps) {
         <div className="mobile-navigation-layer">
           <button className="mobile-navigation-backdrop" type="button" aria-label="Закрыть меню разделов" onClick={() => setMoreOpen(false)} />
           <section className="mobile-navigation-sheet" id="mobile-navigation-sheet" ref={sheetRef} role="dialog" aria-modal="true" aria-labelledby="mobile-navigation-title" tabIndex={-1}>
-            <header>
+            <header role="presentation">
               <h2 id="mobile-navigation-title">Все разделы</h2>
               <button className="icon-button" type="button" aria-label="Закрыть меню" onClick={() => setMoreOpen(false)}>
                 <Icon name="close" size={22} />

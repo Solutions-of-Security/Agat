@@ -16,7 +16,7 @@ test.use({ actionTimeout: 7000, reducedMotion: "reduce", locale: "ru-RU" });
 const routes = {
   overview: "Обзор", runs: "Запуски", approvals: "Согласования", knowledge: "Знания",
   agents: "Агенты", processes: "Процессы", evals: "Качество", nodes: "Узлы",
-  models: "Модели", fleet: "Fleet / HA", tools: "MCP", a2a: "A2A",
+  models: "Модели", fleet: "Система и HA", tools: "Инструменты MCP", a2a: "Обмен A2A",
 };
 const shared = ["overview", "runs", "approvals", "knowledge"];
 const work = [...shared, "evals", "tools", "a2a"];
@@ -171,7 +171,7 @@ async function rejectWithKeyboard(page, store, origin, runId, isMobile, info) {
   await expect(button(main, "Отклонить")).toHaveCount(0);
   for (const link of [targetUrl + "-unknown", targetUrl.replace(runId, "missing-run"), origin + "/#approvals/missing-run"]) {
     await page.goto(link);
-    await expect(main.getByRole("heading", { name: "Согласование недоступно" })).toBeVisible();
+    await expect(main.getByRole("heading", { name: "Запрос недоступен" })).toBeVisible();
     await expect(main.locator(".approval-decision")).toHaveCount(0);
     await button(main, "Все согласования").press("Enter");
     await expect(main.locator(".approval-queue__item--pending")).toBeVisible();
@@ -182,7 +182,8 @@ async function rejectWithKeyboard(page, store, origin, runId, isMobile, info) {
 async function checkDiagramFit(page) {
   // React Flow measures nodes and applies the viewport on separate animation frames.
   await expect.poll(() => page.locator(".process-page").evaluate(layout => {
-    const rail = layout.querySelector(".process-canvas-rail").getBoundingClientRect();
+    if (!layout.querySelector(".react-flow__controls")) return { count: 0, outside: [] };
+    const rail = layout.querySelector(".process-editor-bar").getBoundingClientRect();
     const zoom = layout.querySelector(".react-flow__controls").getBoundingClientRect();
     const canvas = layout.querySelector(".react-flow").getBoundingClientRect();
     const tiles = [...layout.querySelectorAll(".process-node--tile")];
@@ -190,7 +191,8 @@ async function checkDiagramFit(page) {
       count: tiles.length,
       outside: tiles.flatMap(tile => {
         const { top, bottom, left, right, width } = tile.getBoundingClientRect();
-        return top < rail.bottom || bottom > zoom.top || left < canvas.left || right > canvas.right || !width
+        const covered = bottom > zoom.top && left < zoom.right && right > zoom.left;
+        return top < rail.bottom - 1 || bottom > canvas.bottom + 1 || covered || left < canvas.left - 1 || right > canvas.right + 1 || !width
           ? [{ id: tile.closest("[data-id]")?.dataset.id, top, bottom, left, right, range: [rail.bottom, zoom.top, canvas.left, canvas.right], viewport: [innerWidth, innerHeight] }]
           : [];
       }),
@@ -201,7 +203,13 @@ async function checkDiagramFit(page) {
 async function checkOutline(page, canDesign, info, screenshot) {
   const trigger = button(page, "Шаги и связи");
   const dialog = page.getByRole("dialog", { name: "Шаги и связи" });
-  const misses = await page.locator(".process-canvas-rail button:enabled, .react-flow__controls button:enabled").evaluateAll(elements =>
+  const graph = button(page, "Граф");
+  if (await graph.getAttribute("aria-pressed") === "false") {
+    await expect(page.locator(".step-list li")).toHaveCount(5);
+    await graph.click();
+  }
+  if (page.viewportSize().width < 1200) await button(page, "Показать схему целиком").click();
+  const misses = await page.locator(".process-editor-bar button:enabled, .react-flow__controls button:enabled").evaluateAll(elements =>
     elements.filter(el => {
       const rect = el.getBoundingClientRect();
       return rect.width < 44 || rect.height < 44 || rect.bottom > innerHeight || !el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.bottom - 3));
@@ -264,6 +272,9 @@ async function checkOutline(page, canDesign, info, screenshot) {
     await layout.getByRole("button", { name: "Увеличить схему", exact: true }).click();
     await expect.poll(zoom).toBeGreaterThan(initial);
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(layout.locator(".step-list li")).toHaveCount(5);
+    await graph.click();
+    await button(layout, "Показать схему целиком").click();
     const columns = () => layout.locator(".process-node--tile").evaluateAll(nodes =>
       new Set(nodes.map(node => Math.round(node.getBoundingClientRect().left))).size);
     await expect.poll(columns).toBe(1);
@@ -274,6 +285,10 @@ async function checkOutline(page, canDesign, info, screenshot) {
     await checkDiagramFit(page);
   }
   await page.locator("#process-workspace-panel-schema").focus();
+  await page.keyboard.press("Tab");
+  await expect(button(layout, "Список")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(graph).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(trigger).toBeFocused();
   await page.keyboard.press("Enter");
@@ -363,7 +378,8 @@ async function checkMenu(page, allowed) {
     await toggle.press("Enter");
   }
   const labels = await page.locator(isMobile ? ".bottom-nav button:visible,.mobile-navigation-section button:visible" :
-    ".sidebar__link:visible").allTextContents();
+    ".sidebar__link:visible").evaluateAll(items => items.map(item =>
+      [...item.querySelectorAll("span:not(.pending-count)")].map(span => span.textContent).join("") || item.innerText));
   expect([...new Set(labels.map(s => s.trim()).filter(s => s !== "Ещё"))].sort()).toEqual(allowed.map(key => routes[key]).sort());
   if (isMobile && await more.count()) {
     await page.keyboard.press("Shift+Tab");
@@ -444,20 +460,21 @@ test("all local roles can use the populated operator workspace at supported widt
             const main = page.locator(view === "processes" ? "main.process-page" : "main#" + view);
             await expect(main).toBeVisible();
             if (view === "overview") {
-              await expect(button(main, "Управлять")).toHaveCount(allowed.includes("agents") ? 1 : 0);
-              await expect(page.locator(".node-rail__manage")).toHaveCount(allowed.includes("nodes") ? 1 : 0);
-              if (["viewer", "auditor"].includes(role)) await expect(main.locator(".page-title__action")).toHaveCount(0);
+              await expect(button(main, "Все агенты")).toHaveCount(allowed.includes("agents") ? 1 : 0);
+              await expect(main.getByRole("button", {name: /Узлы онлайн/})).toHaveCount(allowed.includes("nodes") ? 1 : 0);
+              if (["viewer", "auditor"].includes(role)) await expect(main.locator(".quick-task")).toHaveCount(0);
             }
             if (view === "nodes") await expect(main.locator("#worker-setup")).toContainText("администратору всех проектов");
             if (view === "models") {
-              await expect(main.locator(".model-router-controls select")).toBeDisabled();
+              await button(main, "Правила выбора").click();
+              await expect(main.locator(".model-router-fields select")).toBeDisabled();
               await expect(main.locator(".model-router-card button[type=submit]")).toHaveCount(0);
             }
-            if (view === "tools") await expect(button(main, "Emergency deny")).toHaveCount(0);
+            if (view === "tools") await expect(button(main, "Блокировать все вызовы")).toHaveCount(0);
             if (view === "evals") {
-              const datasets = main.getByRole("tab", { name: /Datasets/ });
+              const datasets = main.getByRole("tab", { name: /Наборы/ });
               await datasets.press("Enter");
-              await expect(main.getByText(dataset.name, { exact: true }).first()).toBeVisible();
+              await expect(main.getByRole("heading", { name: dataset.name, exact: true })).toBeVisible();
             }
             if (view === "processes") await expect(main.getByRole("button", { name: /Есть расхождения/ }).first()).toBeAttached();
             if (view === "approvals") {
@@ -536,19 +553,25 @@ test("all local roles can use the populated operator workspace at supported widt
         await page.goto(origin + "/#processes?processId=" + processDefinition.id + "&nodeId=check");
         await expect(page.locator(".process-inspector")).toBeVisible();
         await expect(button(page, "Опубликовать")).toBeEnabled({ enabled: capability === "design" });
+        await expect(page.locator(".process-delete-step")).toBeEnabled({ enabled: capability === "design" });
+        await button(page, "Закрыть настройки").press("Enter");
+        if (isMobile) {
+          await expect(page.locator(".step-list li")).toHaveCount(5);
+          await expect(page.locator(".step-list__add").first()).toBeVisible({ visible: capability === "design" });
+          await button(page, "Граф").click();
+        }
         const branches = page.locator(".process-edge-controls > span");
         await expect(branches.filter({ hasText: /^да$/ })).toBeVisible();
         await expect(branches.filter({ hasText: /^нет$/ })).toBeVisible();
         await expect(page.locator(".process-edge-controls > button").first()).toBeVisible({ visible: capability === "design" });
-        await expect(page.locator(".process-delete-step")).toBeEnabled({ enabled: capability === "design" });
-        await button(page, "Закрыть настройки").press("Enter");
         if (capability === "run") await checkOutline(page, false, info);
         else await insertFromOutline(page, store, processDefinition.id);
         await page.goto(origin + "/#tools?credentials=1");
         await expect(page.locator("main#tools")).toBeVisible();
         await expect(page.locator(".credentials-dialog[open]")).toHaveCount(0);
-        await expect(button(page, "Credentials")).toHaveCount(0);
-        await expect(button(page, "Preview diff")).toHaveCount(1);
+        await expect(button(page, "Секреты")).toHaveCount(0);
+        await button(page, "Правила доступа").click();
+        await expect(button(page, "Проверить изменения")).toHaveCount(1);
       } finally { await context.close(); }
     }
   } finally {
