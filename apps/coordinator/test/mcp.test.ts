@@ -965,30 +965,43 @@ describe("MCP gateway and risk policy", () => {
       && /UTF-8/.test(error.message) && !error.message.includes("PRIVATE"));
     pages.push({ invalidUtf8: true });
     await assert.rejects(sdk.listTools(connection), /utf-8|encoded|response/i);
-    pages.push({ nextCursor: "more" }, { tools: [readTool("second")], nextCursor: "more" });
-    await assert.rejects(sdk.listTools(connection), /неполный каталог/);
-    const warnings = t.mock.method(console, "warn", () => {});
-    const invalidHeader = { type: "object", properties: { id: { type: "string", "x-mcp-header": "PRIVATE header" } } };
-    for (const options of [{},{wireType:"text/event-stream"},{wireType:"text/event-stream",resume:{}}]) {
-      pages.push({ tools: [readTool("ok"), { ...readTool("PRIVATE_name"), inputSchema: invalidHeader }], ...options });
-      await assert.rejects(sdk.listTools(connection), /x-mcp-header/);
-      assert.equal(warnings.mock.callCount(), 0);
+    for (const cursors of [["a", "a"], ["a", "b", "a"]]) {
+      const last = { tools: [readTool("last")] };
+      pages.push(...cursors.map((nextCursor, i) => ({ nextCursor, tools: [readTool("page" + i)] })), last);
+      await assert.rejects(sdk.listTools(connection), /неполный каталог/);
+      assert.deepEqual(pages, [last], "a repeated cursor must stop pagination before another request");
+      pages.length = 0;
     }
-    const beforeInvalidCall = requests.length;
-    await assert.rejects(sdk.callTool(connection, { ...catalog.tools[0], inputSchema: invalidHeader }, { id: "1" }),
-      /x-mcp-header/);
-    assert.equal(requests.length, beforeInvalidCall);
+    const warnings = t.mock.method(console, "warn", () => {});
     const header = { type: "string", "x-mcp-header": "Request-Id" };
+    for (const inputSchema of [
+      { type: "object", properties: { id: { type: "string", "x-mcp-header": "PRIVATE header" } } },
+      { type: "object", properties: { id: header, amount: { type: "number", "x-mcp-header": "Amount" } } },
+    ]) {
+      for (const options of [{}, { wireType: "text/event-stream" }, { wireType: "text/event-stream", resume: {} }]) {
+        pages.push({ tools: [readTool("ok"), { ...readTool("PRIVATE_name"), inputSchema }], ...options });
+        await assert.rejects(sdk.listTools(connection), error => error instanceof Error
+          && /x-mcp-header/.test(error.message) && !error.message.includes("PRIVATE"));
+        assert.equal(warnings.mock.callCount(), 0);
+      }
+      const beforeInvalidCall = requests.length;
+      await assert.rejects(sdk.callTool(connection, { ...catalog.tools[0]!, inputSchema }, { id: "1", amount: 1.5 }),
+        /x-mcp-header/);
+      assert.equal(requests.length, beforeInvalidCall);
+    }
     const fields = { type: "object", properties: { id: header } };
     const supported = { type: "object", properties: {
       nested: fields, flag: { type: "boolean", "x-mcp-header": "Flag" },
-      count: { type: "integer", "x-mcp-header": "Count" }, price: { type: "number", "x-mcp-header": "price" },
+      count: { type: "integer", "x-mcp-header": "Count" }, price: { type: "number" },
     }, examples: [{ "x-mcp-header": "data, not a declaration" }] };
     pages.push({ tools: [{ ...readTool("first"), inputSchema: supported },{ ...readTool("second"), inputSchema: fields }] });
     const verified = await sdk.listTools(connection);
     assert.equal(verified.tools.length, 2);
     await sdk.callTool(connection, verified.tools[0], { nested: { id: "42" }, flag: true, count: 2, price: 1.5 });
     assert.equal(requests.at(-1)?.headers["mcp-param-request-id"], "42");
+    assert.equal(requests.at(-1)?.headers["mcp-param-flag"], "true");
+    assert.equal(requests.at(-1)?.headers["mcp-param-count"], "2");
+    assert.equal(requests.at(-1)?.headers["mcp-param-price"], undefined);
     assert.equal(warnings.mock.callCount(), 0);
     warnings.mock.restore();
     pages.push({ nextCursor: "page", tools: [{ ...readTool(), description: "x".repeat(700) }] },
@@ -1029,7 +1042,7 @@ describe("MCP gateway and risk policy", () => {
       ...[null, true, "", "x:y", "field\n", "моё", "a b", []].map(value => ({
         type: "object", properties: { id: { ...header, "x-mcp-header": value } },
       })),
-      ...["array", "object", ["string", "null"], undefined].map(type => ({
+      ...["number", "array", "object", ["string", "null"], undefined].map(type => ({
         type: "object", properties: { id: { ...header, type } },
       })),
       ...["items", "contains", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",

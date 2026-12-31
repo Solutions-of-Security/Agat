@@ -600,19 +600,28 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline,
         () => scopedMcpServerCredential(server, credentialOperation, tool), catalog),
     });
-    // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
-    // header declarations. Reject partial results instead of publishing them.
+    // Inspect each page before the SDK aggregates tools. A cursor can repeat
+    // even when the server returns different tools on each page.
     let entries = 0;
     let complete = false;
     let invalidated = false;
     let ttlMs = 86_400_000;
     let privateCatalog = false;
     if (catalog) {
+      const seenCursors = new Set<string>();
       transport.onmessage = (message) => {
         if ("method" in message && message.method === "notifications/tools/list_changed") invalidated = true;
         if (!("result" in message) || !Array.isArray(message.result.tools)) return;
+        const cursor = message.result.nextCursor;
+        if (typeof cursor === "string") {
+          if (seenCursors.has(cursor)) {
+            stop.abort(new McpDiagnosticError("incomplete"));
+            return;
+          }
+          seenCursors.add(cursor);
+        }
         entries += message.result.tools.length;
-        complete = message.result.nextCursor === undefined;
+        complete = cursor === undefined;
         ttlMs = Math.min(ttlMs, boundedInteger(message.result.ttlMs, 30_000, 86_400_000, server.catalogTtlSeconds * 1_000));
         privateCatalog ||= message.result.cacheScope !== "public";
       };
